@@ -101,12 +101,6 @@ pub(crate) struct Config {
     #[arg(long, env, default_value_t = false)]
     pub darwin_late_reason_sampling: bool,
 
-    /// Count the JSON shape of each schedule location's `plat`, and log one
-    /// structure-only sample per shape (`plat_probe`, DS-638). Changes
-    /// nothing published. Remove with the probe.
-    #[arg(long, env, default_value_t = true, action = clap::ArgAction::Set)]
-    pub darwin_plat_shape_probe: bool,
-
     #[command(flatten)]
     pub health: ds_runtime::service_args::HealthArgs,
     #[command(flatten)]
@@ -167,8 +161,6 @@ mod tests {
         assert_eq!(config.kafka_auto_offset_reset, "latest");
         assert_eq!(config.batch_max_secs, 30);
         assert!(!config.darwin_late_reason_sampling);
-        assert!(config.darwin_plat_shape_probe);
-        assert!(!parse(&["--darwin-plat-shape-probe", "false"]).darwin_plat_shape_probe);
         assert!(config.sasl_credentials().is_none());
     }
 

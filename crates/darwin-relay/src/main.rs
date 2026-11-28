@@ -19,7 +19,6 @@
 mod config;
 mod kafka;
 mod metrics;
-mod plat_probe;
 mod pushport;
 mod relay;
 mod sampling;
@@ -52,12 +51,9 @@ async fn run() -> anyhow::Result<()> {
     if config.darwin_late_reason_sampling {
         sampling::enable();
     }
-    if config.darwin_plat_shape_probe {
-        plat_probe::enable();
-    }
     if config.metrics.metrics_enabled {
         ds_runtime::metrics::install(config.metrics_port)?;
-        metrics::register(config.darwin_plat_shape_probe);
+        metrics::register();
     }
 
     let (ready, progress) = health_http::spawn_with_progress(
