@@ -23,6 +23,10 @@ pub(crate) const STATUS_ELEMENTS: &str = "darwin_relay_status_elements_total";
 /// `darwin_relay_late_reasons_total{level}`: `LateReason` elements read
 /// while sampling is on; `level` is `service` or `location`.
 pub(crate) const LATE_REASONS: &str = "darwin_relay_late_reasons_total";
+/// `darwin_relay_schedule_plat_shape_total{element, shape}`: schedule
+/// location elements examined while `DARWIN_PLAT_SHAPE_PROBE` is on, by
+/// kind and by the JSON shape of their `plat` (`plat_probe`, DS-638).
+pub(crate) const SCHEDULE_PLAT_SHAPE: &str = "darwin_relay_schedule_plat_shape_total";
 /// `darwin_relay_batches_published_total`.
 pub(crate) const BATCHES: &str = "darwin_relay_batches_published_total";
 /// `darwin_relay_last_message_timestamp_seconds`: the newest Darwin `ts`
@@ -64,6 +68,11 @@ pub(crate) fn late_reason(level: &'static str) {
     metrics::counter!(metric_name(LATE_REASONS), "level" => level).increment(1);
 }
 
+pub(crate) fn plat_shape(element: &'static str, shape: &'static str) {
+    metrics::counter!(metric_name(SCHEDULE_PLAT_SHAPE), "element" => element, "shape" => shape)
+        .increment(1);
+}
+
 pub(crate) fn batch_published() {
     metrics::counter!(metric_name(BATCHES)).increment(1);
 }
@@ -86,7 +95,20 @@ pub(crate) fn set_consumer_lag(partition: i32, lag: i64) {
 }
 
 /// Every counter at 0, so `increase()` sees the first one.
-pub(crate) fn register() {
+/// `plat_probe` is `DARWIN_PLAT_SHAPE_PROBE`: its series exist only when on.
+pub(crate) fn register(plat_probe: bool) {
+    if plat_probe {
+        for element in crate::pushport::SCHEDULE_LOCATIONS {
+            for shape in crate::plat_probe::SHAPES {
+                metrics::counter!(
+                    metric_name(SCHEDULE_PLAT_SHAPE),
+                    "element" => element,
+                    "shape" => shape
+                )
+                .increment(0);
+            }
+        }
+    }
     for outcome in ["document", "heartbeat", "xml", "malformed"] {
         metrics::counter!(metric_name(RECORDS), "outcome" => outcome).increment(0);
     }
@@ -122,13 +144,30 @@ mod tests {
         );
     }
 
+    /// Every (element, shape) series exists at 0 with the probe on, none off.
+    #[test]
+    fn plat_shape_series_are_registered_only_with_the_probe() {
+        let render = |on: bool| {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            metrics::with_local_recorder(&recorder, || register(on));
+            handle.render()
+        };
+        let on = render(true);
+        assert!(on.contains(
+            "distant_signal_darwin_relay_schedule_plat_shape_total{element=\"OPDT\",shape=\"object\"} 0"
+        ));
+        assert_eq!(on.matches("schedule_plat_shape_total{").count(), 49);
+        assert!(!render(false).contains("schedule_plat_shape_total"));
+    }
+
     /// Both reasons exist at 0, so an alert's `increase()` sees the first
     /// reset.
     #[test]
     fn offset_resets_are_registered_at_zero() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, register);
+        metrics::with_local_recorder(&recorder, || register(true));
         let rendered = handle.render();
         for reason in [RESET_NO_COMMITTED_OFFSET, RESET_AFTER_ERROR] {
             let series =
