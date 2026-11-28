@@ -225,6 +225,38 @@ and logs up to 50 samples, at most one every 30 seconds, as
 and no RID, UID or time. A day of data gives the share of `TS` elements that
 carry a reason and the codes seen; turn it off afterwards.
 
+## Schedule platform probe (DS-638)
+
+`darwin_calls.planned_platform` is never populated in production although
+`schedule` messages decode. The decoder reads a schedule location's `plat`
+as a string, number or bool only, so a `plat` that Darwin's JSON renders as
+an object (`{"": "3", "platsup": "true"}`, like a `TS` location's) is
+dropped; an absent `plat` is dropped too. Nothing stored tells these apart,
+and populating the column changes the stored `platform_basis` (`altered`
+becomes possible), so it needs assessing first. The probe changes no
+decoding: it only counts and samples.
+
+It is on by default and switched with `DARWIN_PLAT_SHAPE_PROBE`
+(the chart does not set it, so the default applies; to turn it off,
+ds-deploy adds the environment variable `DARWIN_PLAT_SHAPE_PROBE=false` to
+the darwin-relay container, by whatever extra-environment value the chart
+offers). Read it with:
+
+* `distant_signal_darwin_relay_schedule_plat_shape_total{element, shape}`:
+  one per schedule location element, `element` being `OR`, `OPOR`, `IP`,
+  `OPIP`, `PP`, `DT` or `OPDT`, `shape` being `absent`, `string`,
+  `number`, `bool`, `object`, `array` or `null`. Mostly `string` means
+  `plat` decodes and the cause is elsewhere; `object` means the hypothesis
+  holds; mostly `absent` (for `OR`, `IP` and `DT`) means Darwin omits it.
+* One log line per process lifetime for each `element` and `shape` other
+  than `absent` and `string`: `schedule plat shape sample`, with `element`,
+  `shape` and `sample`, the `plat` value with every string replaced by `X`
+  and every number by `0` (booleans, keys and nesting kept), at most 300
+  characters. Nothing else of the location, RID, UID or TIPLOC is logged.
+
+Remove the probe (`plat_probe.rs`, its counter, the setting and this
+section) once the shape is known.
+
 ## Switching on the arrival boards
 
 poller-ldbws's tracked-stop lane can also poll the LDBWS arrivals product

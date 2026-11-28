@@ -48,7 +48,7 @@ const MAX_DECODED_BYTES: u64 = 8 * 1024 * 1024;
 /// The schedule location elements, by their XSD names: origin, operational
 /// origin, intermediate, operational intermediate, passing point,
 /// destination, operational destination.
-const SCHEDULE_LOCATIONS: [&str; 7] = ["OR", "OPOR", "IP", "OPIP", "PP", "DT", "OPDT"];
+pub(crate) const SCHEDULE_LOCATIONS: [&str; 7] = ["OR", "OPOR", "IP", "OPIP", "PP", "DT", "OPDT"];
 
 /// What one record held.
 #[derive(Debug, PartialEq)]
@@ -309,6 +309,7 @@ fn parse_schedule(schedule: &Value, ts: DateTime<Utc>, batch: &mut Batch) {
     });
     for kind in SCHEDULE_LOCATIONS {
         for location in many(schedule.get(kind)) {
+            crate::plat_probe::note(kind, location);
             let Some(key) = call_key(&rid, location) else {
                 continue;
             };
@@ -647,6 +648,49 @@ mod tests {
             decode_record(no_ts.as_bytes()),
             Err(DecodeError::BadTimestamp(None))
         );
+    }
+
+    /// The plat probe (DS-638) reads a schedule and changes nothing in what
+    /// is decoded, whatever shape `plat` has.
+    #[test]
+    fn the_plat_probe_does_not_change_decoding() {
+        let shapes = [
+            serde_json::json!("3"),
+            serde_json::json!({ "": "3", "platsup": "true" }),
+            serde_json::json!(4),
+            serde_json::json!(true),
+            serde_json::json!(["1", "2"]),
+            Value::Null,
+        ];
+        let mut records = vec![fixture("schedule.json")];
+        for plat in shapes {
+            let schedule = serde_json::json!({
+                "ts": "2099-01-01T07:00:00Z",
+                "uR": { "schedule": {
+                    "rid": "209901018799001", "uid": "Z99001", "ssd": "2099-01-01",
+                    "OR": { "tpl": "LEEDS", "ptd": "09:00", "plat": plat },
+                    "DT": { "tpl": "YORK", "pta": "10:00" }
+                } }
+            });
+            records.push(schedule.to_string());
+        }
+        for record in &records {
+            crate::plat_probe::ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+            let off = decode_record(record.as_bytes());
+            crate::plat_probe::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+            let on = decode_record(record.as_bytes());
+            assert_eq!(on, off);
+        }
+        let Ok(Decoded::Document(batch)) = decode_record(fixture("schedule.json").as_bytes())
+        else {
+            panic!("a document");
+        };
+        let platforms: Vec<_> = batch
+            .schedule_calls
+            .iter()
+            .map(|c| c.planned_platform.as_deref())
+            .collect();
+        assert!(platforms.contains(&Some("12")) && platforms.contains(&Some("3")));
     }
 
     #[test]
