@@ -287,6 +287,7 @@ mod tests {
             dedup_key: "k".to_owned(),
             gbtt_timestamp: None,
             platform: None,
+            loc_stanox: None,
         }
     }
 

@@ -44,12 +44,13 @@ use std::collections::HashSet;
 use common::LineDefinition;
 
 /// Which stations' Movements are stored (the `TRUST_BACKLOG_ALL_STATIONS`
-/// flag, off by default).
+/// flag, on by default).
 ///
-/// `Catalogue` (the default) keeps a Movement only at a CRS in the
+/// `Catalogue` (the flag off) keeps a Movement only at a CRS in the
 /// line-catalogue index. `AllMapped` keeps a Movement at any station whose
-/// STANOX resolves through `stanox_to_crs`; an unmapped STANOX is dropped
-/// either way, and the event-type filter (never PASS) is unaffected.
+/// STANOX resolves through `stanox_to_crs`, and also one whose STANOX has no
+/// CRS (stored with a NULL `crs` and the raw STANOX); `Catalogue` drops the
+/// unmapped. The event-type filter (never PASS) is unaffected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StationScope {
     Catalogue(HashSet<String>),
@@ -72,6 +73,13 @@ impl StationScope {
             Self::Catalogue(index) => index.contains(&crs.to_uppercase()),
             Self::AllMapped => true,
         }
+    }
+
+    /// Whether a Movement whose STANOX has no CRS is kept (with a NULL `crs`
+    /// and the raw STANOX). Only the all-stations scope keeps one: a
+    /// catalogue scope is by CRS, which such a Movement does not have.
+    pub(crate) const fn admits_unmapped(&self) -> bool {
+        matches!(self, Self::AllMapped)
     }
 
     /// A short name for the startup log.
@@ -123,6 +131,7 @@ mod tests {
             pass_through: Vec::new(),
             crs_aliases: std::collections::BTreeMap::new(),
             trunk_for: Vec::new(),
+            opens: None,
         }
     }
 

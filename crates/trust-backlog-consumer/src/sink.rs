@@ -236,6 +236,7 @@ mod db_tests {
             dedup_key: format!("{tag}-{key}"),
             gbtt_timestamp: None,
             platform: None,
+            loc_stanox: None,
         }
     }
 
@@ -370,6 +371,64 @@ mod db_tests {
         );
         assert_eq!(via_db.rejected[0].index, 3);
         assert_eq!(via_db.rejected[0].sqlstate, "23514");
+    }
+
+    /// DS-638: Movements at STANOX with no CRS are stored with a NULL `crs`
+    /// and the raw `loc_stanox`; two different unmapped STANOX at the same
+    /// instant stay two rows (gaps over duplicates), and a redelivery of the
+    /// same one stays one.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with DATABASE_URL set and --ignored"]
+    async fn unmapped_movements_are_stored_with_the_raw_stanox_and_do_not_collapse() {
+        let pool = pool().await;
+        let tag = tag("u");
+        let sink = DbSink { pool: pool.clone() };
+        let unmapped = |stanox: &str| {
+            let planned = "1787942000000";
+            let dedup_key = format!(
+                "{tag}-{}",
+                trust_schema::dedup::dedup_key(
+                    "221832406",
+                    "0003",
+                    Some("DEPARTURE"),
+                    Some(stanox),
+                    Some(planned),
+                    "2099-04-04".parse().unwrap(),
+                )
+            );
+            TrustBacklogEventMessage {
+                crs: None,
+                loc_stanox: Some(stanox.to_string()),
+                event_type: Some("DEPARTURE".to_string()),
+                planned_timestamp: at("08:00"),
+                actual_timestamp: at("08:00"),
+                variation_status: Some("ON TIME".to_string()),
+                delay_minutes: Some(0),
+                dedup_key,
+                ..event(&tag, true, "0003", "unused")
+            }
+        };
+        let batch = vec![unmapped("99991"), unmapped("99992")];
+        let first = sink.write_backlog(&batch).await.unwrap();
+        let again = sink.write_backlog(&batch).await.unwrap();
+        let rows = snapshot(&pool, &tag).await;
+        cleanup(&pool, &tag).await;
+
+        assert_eq!(first.upserted, 2);
+        assert_eq!(first.rejected, []);
+        assert_eq!(again.rejected, []);
+        let backlog: Vec<&String> = rows
+            .iter()
+            .filter(|row| row.starts_with("backlog "))
+            .collect();
+        assert_eq!(backlog.len(), 2, "{rows:#?}");
+        for (row, stanox) in [(backlog[0], "99991"), (backlog[1], "99992")] {
+            assert!(row.contains("\"crs\": null"), "{row}");
+            assert!(
+                row.contains(&format!("\"loc_stanox\": \"{stanox}\"")),
+                "{row}"
+            );
+        }
     }
 
     /// A feed that has handed out one batch, so the XACK has something to

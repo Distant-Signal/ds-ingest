@@ -1,7 +1,8 @@
 //! `trust-backlog-consumer`: a third, independent Redis Streams consumer
 //! group on the `movement-events` stream, retaining a short,
-//! catalogued-line-scoped (unless `TRUST_BACKLOG_ALL_STATIONS` is on, which
-//! widens Movements to every station with a mapped STANOX; see
+//! catalogued-line-scoped (when `TRUST_BACKLOG_ALL_STATIONS` is off; it is on by default, which
+//! widens Movements to every station, storing an unmapped STANOX with a NULL
+//! CRS and the raw STANOX; see
 //! docs/trust-backlog-consumer.md), key-journey-point-only backlog of TRUST
 //! events for late-tracking pins. See
 //! docs/superpowers/specs/2026-09-05-trust-event-backlog-design.md and
@@ -965,8 +966,8 @@ mod tests {
     }
 
     /// A departure at a station outside the catalogue is collected only
-    /// with the all-stations scope; PASS and an unmapped STANOX are dropped
-    /// under both.
+    /// with the all-stations scope; PASS is dropped under both; an unmapped
+    /// STANOX is kept (NULL CRS, raw STANOX) under the all-stations scope.
     #[test]
     fn all_stations_collects_a_departure_outside_the_catalogue() {
         let payload = r#"[
@@ -1015,9 +1016,13 @@ mod tests {
             1,
             false,
         );
-        assert_eq!(on.events.len(), 1, "{:?}", on.events);
-        assert_eq!(on.events[0].crs.as_deref(), Some("WAT"));
-        assert_eq!(on.events[0].event_type.as_deref(), Some("DEPARTURE"));
+        assert_eq!(on.events.len(), 2, "{:?}", on.events);
+        let unmapped = on.events.iter().find(|e| e.crs.is_none()).unwrap();
+        assert_eq!(unmapped.loc_stanox.as_deref(), Some("99999"));
+        let mapped = on.events.iter().find(|e| e.crs.is_some()).unwrap();
+        assert_eq!(mapped.crs.as_deref(), Some("WAT"));
+        assert_eq!(mapped.loc_stanox, None);
+        assert_eq!(mapped.event_type.as_deref(), Some("DEPARTURE"));
     }
 
     /// A freight Activation is labelled only with the flag on, with the
@@ -1148,6 +1153,7 @@ mod deliver_batch_tests {
             dedup_key: dedup_key.to_string(),
             gbtt_timestamp: None,
             platform: None,
+            loc_stanox: None,
         }
     }
 
