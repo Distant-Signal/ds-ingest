@@ -4,6 +4,11 @@
 //! `full-coverage-window-stats/1` and `station-full-coverage-samples/1` on
 //! `ds:ingest:full-coverage`.
 //!
+//! `station-samples/1` round-trips each departure through `common::StationDeparture`
+//! (not raw JSON), so the optional `mode` (`bus` or `ferry`; absent for a train;
+//! an unknown word becomes `other`) is stored unchanged. A writer older than ds-core
+//! v0.20.0 would drop it.
+//!
 //! Each `/1` body is today's api route body (a JSON array of rows), and each
 //! handler is the `ds-store` upsert that route calls, on the writer's
 //! transaction, with:

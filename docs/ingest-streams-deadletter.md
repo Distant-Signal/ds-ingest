@@ -187,3 +187,13 @@ After you have recovered or deliberately discarded a record:
 ```sh
 $REDIS XDEL ds:dlq:<domain> <id> [<id> ...]
 ```
+
+## Departure `mode` in station samples
+
+`station-samples/1` departures carry an optional `mode` (`bus` or `ferry`;
+absent for a train; any other word reads as `other`), ds-core v0.20.0's
+`StationDeparture.mode`. The writer decodes each snapshot into the typed
+`StationSample` and stores that, so `mode` reaches `station_samples.departures`
+unchanged, and an unknown word does not dead-letter the snapshot. A writer
+older than v0.20.0 silently drops the field and stores a bus as a train, so
+the writer must be deployed before any poller emits a mode.
