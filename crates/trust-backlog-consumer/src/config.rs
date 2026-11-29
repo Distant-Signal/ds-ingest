@@ -143,17 +143,16 @@ pub(crate) struct Config {
     #[arg(long, env, default_value_t = false)]
     pub train_service_labels_enabled: bool,
 
-    /// Stores TRUST Movements (`0003`) at any station whose STANOX resolves
-    /// through `stanox_to_crs`, instead of only stations in the line
-    /// catalogue's CRS index. Off by default: the catalogue scope was a
-    /// storage-ceiling choice (Decision 2 of the 2026-09-05 trust event
-    /// backlog design); measured, the wider scope adds about 7% rows
-    /// (roughly 40k a day, 0.25-0.4 GB at the current retention). An
-    /// unmapped STANOX is still dropped, PASS, `ChangeOfOrigin` and
-    /// `ChangeOfIdentity` still are, and Activation and Cancellation are kept
-    /// either way. Unset it and restart to roll back; the extra rows age
-    /// out with retention. See docs/trust-backlog-consumer.md.
-    #[arg(long, env, default_value_t = false)]
+    /// Stores TRUST Movements (`0003`) at any station, instead of only
+    /// stations in the line catalogue's CRS index. On by default (the chart's
+    /// `trustBacklogConsumer.allStationsEnabled` is on too). A Movement whose
+    /// STANOX has no CRS is stored with a NULL `crs` and the raw `loc_stanox`
+    /// rather than dropped; a Movement with no STANOX, PASS, `ChangeOfOrigin`
+    /// and `ChangeOfIdentity` are still dropped, and Activation and
+    /// Cancellation are kept either way. Set it to `false` and restart for
+    /// the catalogue-only scope (which also drops the unmapped); the extra
+    /// rows age out with retention. See docs/trust-backlog-consumer.md.
+    #[arg(long, env, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
     pub trust_backlog_all_stations: bool,
 }
 
@@ -254,13 +253,13 @@ mod tests {
         );
     }
 
-    /// Movements outside the catalogue are stored only when asked for.
+    /// Movements outside the catalogue are stored unless switched off.
     #[test]
-    fn all_stations_is_off_by_default_and_reads_its_env_name() {
+    fn all_stations_is_on_by_default_and_reads_its_env_name() {
         use clap::CommandFactory;
-        assert!(!parse(&[]).unwrap().trust_backlog_all_stations);
+        assert!(parse(&[]).unwrap().trust_backlog_all_stations);
         assert!(
-            parse(&["--trust-backlog-all-stations"])
+            !parse(&["--trust-backlog-all-stations=false"])
                 .unwrap()
                 .trust_backlog_all_stations
         );

@@ -8,9 +8,11 @@
 //! - A Movement survives only if its `event_type` is `ARRIVAL` or
 //!   `DEPARTURE` (never `PASS`) AND its translated CRS is in scope:
 //!   this consumer's own `crs_index` (catalogued-line scoping, Decision
-//!   2), or, with `TRUST_BACKLOG_ALL_STATIONS` on, any station whose
-//!   STANOX resolves (`StationScope`). An unmapped STANOX is dropped
-//!   either way.
+//!   2), or, with `TRUST_BACKLOG_ALL_STATIONS` on (the default), any
+//!   station (`StationScope`). A STANOX with no CRS is stored under the
+//!   all-stations scope with a NULL `crs` and the raw `loc_stanox` (never
+//!   dropped for being unmapped); only a Movement with no STANOX at all is
+//!   dropped, and counted.
 //! - An Activation/Cancellation survives regardless of location (neither
 //!   carries one) -- scoping by CRS is meaningless for them; they are
 //!   kept because they're load-bearing plumbing (Activation) or
@@ -315,6 +317,7 @@ pub(crate) fn process_message(
                 dedup_key: dedup,
                 gbtt_timestamp: None,
                 platform: None,
+                loc_stanox: None,
             })
         }
 
@@ -325,12 +328,33 @@ pub(crate) fn process_message(
                 return None;
             }
 
-            let loc_crs = movement
+            // A Movement with no location at all has nothing to store or
+            // label: dropped, but counted. A STANOX with no CRS (absent from
+            // the mapping, or left out of it as ambiguous) is kept with a
+            // NULL `crs` and the raw STANOX, so the event is not lost.
+            let Some(raw_stanox) = movement
                 .loc_stanox
                 .as_deref()
-                .and_then(|stanox| stanox_crs.stanox_to_crs(stanox))?;
-            if !scope.admits(&loc_crs) {
+                .map(str::trim)
+                .filter(|stanox| !stanox.is_empty())
+            else {
+                metrics::counter!(ds_runtime::metrics::metric_name(
+                    "trust_backlog_consumer_movement_no_location_dropped_total"
+                ))
+                .increment(1);
                 return None;
+            };
+            let loc_crs = stanox_crs.stanox_to_crs(raw_stanox);
+            match &loc_crs {
+                Some(crs) if !scope.admits(crs) => return None,
+                None if !scope.admits_unmapped() => return None,
+                _ => {}
+            }
+            if loc_crs.is_none() {
+                metrics::counter!(ds_runtime::metrics::metric_name(
+                    "trust_backlog_consumer_unmapped_stored_total"
+                ))
+                .increment(1);
             }
 
             // ONE correction decision for both fields, anchored on
@@ -446,7 +470,8 @@ pub(crate) fn process_message(
             );
 
             Some(common::TrustBacklogEventMessage {
-                crs: Some(loc_crs),
+                loc_stanox: loc_crs.is_none().then(|| raw_stanox.to_string()),
+                crs: loc_crs,
                 train_uid: state.pending_train_uids.get(&movement.train_id).cloned(),
                 train_id: movement.train_id.clone(),
                 service_date,
@@ -546,6 +571,7 @@ pub(crate) fn process_message(
                 dedup_key: dedup,
                 gbtt_timestamp: None,
                 platform: None,
+                loc_stanox: None,
             })
         }
 
@@ -634,6 +660,7 @@ pub(crate) fn process_message(
                 dedup_key: dedup,
                 gbtt_timestamp: None,
                 platform: None,
+                loc_stanox: None,
             })
         }
 
@@ -817,25 +844,63 @@ mod tests {
         assert_eq!(result.unwrap().crs, Some("WAT".to_string()));
     }
 
-    /// The unmapped-STANOX drop holds with the flag on.
-    #[test]
-    fn an_untranslatable_stanox_is_still_dropped_with_all_stations_on() {
-        let message = TrustMessage::Movement(movement(
-            "221832406",
-            "DEPARTURE",
-            Some("99999"),
-            Some("ON TIME"),
-        ));
+    fn run_movement(
+        stanox: Option<&str>,
+        scope: &StationScope,
+    ) -> Option<common::TrustBacklogEventMessage> {
+        let message =
+            TrustMessage::Movement(movement("221832406", "DEPARTURE", stanox, Some("ON TIME")));
         let mut state = ProcessorState::default();
-        let result = process_message(
+        process_message(
             &message,
             &mut state,
             &stanox_table(),
-            &StationScope::AllMapped,
+            scope,
             today(),
             test_received_at(),
-        );
-        assert!(result.is_none());
+        )
+    }
+
+    /// A mapped STANOX is stored with its CRS and no raw STANOX.
+    #[test]
+    fn a_mapped_stanox_is_stored_with_its_crs() {
+        let event = run_movement(Some("87212"), &StationScope::AllMapped).unwrap();
+        assert_eq!(event.crs.as_deref(), Some("WAT"));
+        assert_eq!(event.loc_stanox, None);
+    }
+
+    /// An unmapped (or ambiguous: the table leaves those out) STANOX is
+    /// stored with a NULL CRS and the raw STANOX.
+    #[test]
+    fn an_unmapped_stanox_is_stored_with_the_raw_stanox_and_no_crs() {
+        let event = run_movement(Some("99999"), &StationScope::AllMapped).unwrap();
+        assert_eq!(event.crs, None);
+        assert_eq!(event.loc_stanox.as_deref(), Some("99999"));
+        assert_eq!(event.msg_type, "0003");
+        assert_eq!(event.event_type.as_deref(), Some("DEPARTURE"));
+    }
+
+    /// A Movement with no STANOX at all has nothing to store.
+    #[test]
+    fn a_movement_without_a_stanox_is_dropped() {
+        assert!(run_movement(None, &StationScope::AllMapped).is_none());
+        assert!(run_movement(Some("  "), &StationScope::AllMapped).is_none());
+    }
+
+    /// The catalogue scope is by CRS, so it still drops the unmapped.
+    #[test]
+    fn the_catalogue_scope_drops_an_unmapped_stanox() {
+        assert!(run_movement(Some("99999"), &crs_index_with(&["WAT"])).is_none());
+    }
+
+    /// Gaps over duplicates: two unmapped STANOX at the same instant keep
+    /// distinct dedup keys, so neither row collapses into the other.
+    #[test]
+    fn two_unmapped_stanox_at_the_same_time_do_not_share_a_dedup_key() {
+        let one = run_movement(Some("99991"), &StationScope::AllMapped).unwrap();
+        let two = run_movement(Some("99992"), &StationScope::AllMapped).unwrap();
+        assert_eq!(one.planned_timestamp, two.planned_timestamp);
+        assert_ne!(one.dedup_key, two.dedup_key);
     }
 
     /// PASS stays dropped with the flag on.

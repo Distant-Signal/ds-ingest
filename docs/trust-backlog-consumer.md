@@ -8,34 +8,57 @@ consumer group and writes Postgres directly.
 ## What is stored
 
 - Activation (`0001`) and Cancellation (`0002`): always.
-- Movement (`0003`): only `ARRIVAL` and `DEPARTURE`, never `PASS`, and only
-  at a station that passes the scope below.
+- Movement (`0003`): only `ARRIVAL` and `DEPARTURE`, never `PASS`, at any
+  station (see the scope below). A Movement is never dropped for being
+  unmapped: see "Unmapped locations".
 - ChangeOfOrigin, ChangeOfIdentity and unknown types: never.
-- A Movement whose STANOX has no CRS in `stanox_to_crs` is dropped in every
-  scope.
+- Rows are never given a `raw_body`, and are deleted after
+  `TRUST_EVENT_BACKLOG_RETENTION_DAYS` (1 day in production).
 
 ## Scope: `TRUST_BACKLOG_ALL_STATIONS`
 
-By default (unset or `false`) a Movement is stored only at a CRS in the
-line catalogue's station index. That was Decision 2 of the 2026-09-05 trust
-event backlog design, a scope and storage-ceiling choice rather than a
-correctness one.
-
-With `TRUST_BACKLOG_ALL_STATIONS=true` a Movement is stored at any station
-whose STANOX resolves through `stanox_to_crs`. Only the CRS check changes:
-the event-type filter, the unmapped-STANOX drop, retention and the metrics
-are the same. The consumer logs the active scope once at startup
+The default is `true` (the chart's `trustBacklogConsumer.allStationsEnabled`
+is `true` too): a Movement is stored at any station. Set it to `false` and
+restart for the older catalogue-only scope, where a Movement is stored only
+at a CRS in the line catalogue's station index (Decision 2 of the
+2026-09-05 trust event backlog design, a storage-ceiling choice). The
+catalogue scope is by CRS, so it also drops a Movement whose STANOX has no
+CRS. Nothing is deleted on a change; the extra rows age out with retention.
+The consumer logs the active scope once at startup
 (`TRUST backlog Movement scope`).
 
-Measured extra volume: about 7% more rows, roughly 40k rows a day, or
-0.25 to 0.4 GB at the current retention.
+All stations measured about 7% more rows than the catalogue scope, roughly
+40k rows a day, or 0.25 to 0.4 GB at the earlier retention.
 
-## Trial and rollback
+## Unmapped locations
 
-- Trial: set `TRUST_BACKLOG_ALL_STATIONS=true` in the trust-backlog-consumer
-  environment through Ranma-Config and let Flux roll the pod. No migration
-  or grant change is needed. A named chart value is a later ds-deploy
-  change.
-- Rollback: unset it (or set it to `false`) and restart. Nothing is deleted;
-  the extra rows age out with `TRUST_EVENT_BACKLOG_RETENTION_DAYS`.
-- Watch `trust_event_backlog` row growth and the table size over the trial.
+A Movement whose `loc_stanox` has no CRS in `stanox_to_crs` (absent from the
+table, or left out of it because the STANOX is ambiguous) is stored, not
+dropped: `crs` is NULL and the raw STANOX is kept in
+`trust_event_backlog.loc_stanox` (ds-core v0.19.0), and the replay carries it
+into `train_movement_events.loc_stanox`. A mapped Movement leaves
+`loc_stanox` NULL, as before. The dedup key already includes the STANOX, so
+two different unmapped STANOX at the same time stay two rows.
+
+Readers tolerate the NULL `crs`: a match by CRS (`UPPER(crs) = UPPER($1)`)
+never matches a NULL, and the movement apply path uses the CRS, else the
+STANOX. Nothing in this repository reads `crs` from the backlog.
+
+Only a Movement with no STANOX at all is still dropped, as there is nothing
+to store.
+
+## Metrics
+
+- `trust_backlog_consumer_unmapped_stored_total`: Movements stored with a
+  NULL `crs` and their raw STANOX.
+- `trust_backlog_consumer_movement_no_location_dropped_total`: Movements
+  dropped because they carry no STANOX.
+- `trust_backlog_consumer_timestamp_correction_total{outcome}`: timestamp
+  corrections, as before.
+
+## Rollback
+
+Set `TRUST_BACKLOG_ALL_STATIONS=false` and restart: the catalogue scope also
+stops storing unmapped Movements. Rows already stored age out with
+retention. The consumer writes `loc_stanox` only after the ds-migrate image
+v0.19.0 has run.
