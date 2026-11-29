@@ -27,6 +27,8 @@ pub(crate) fn synthesize_departure(uid: &str, derived: &DerivedState) -> Station
         planned_platform: None,
         rsid: None,
         calling_points: Vec::new(),
+        // Every row here is a train: TRUST has no buses or ferries.
+        mode: None,
     }
 }
 
@@ -81,6 +83,7 @@ pub(crate) fn build_line_row(
                     planned_platform: None,
                     rsid: None,
                     calling_points: Vec::new(),
+                    mode: None,
                 }),
             },
         )

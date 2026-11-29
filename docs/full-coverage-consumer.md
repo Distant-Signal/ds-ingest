@@ -208,3 +208,9 @@ position condition keeps that drift from raising an alarm. The same exact rule
 now also applies to `trust_consumer_stream_gap_detected_total` and
 `trust_backlog_consumer_stream_gap_detected_total`, since those consumers call
 the same function.
+
+## Trains only
+
+The consumer builds its `StationDeparture` rows from TRUST movements, never
+from station samples, so every row has `mode: None` (a train) and a bus or
+ferry departure cannot reach the delay statistics.

@@ -278,6 +278,77 @@ async fn station_samples_apply_once_in_order_clamped_with_freshness() {
     .await;
 }
 
+#[tokio::test]
+#[ignore = "requires a live database; run with DATABASE_URL set and --ignored"]
+async fn station_samples_carry_departure_mode_through() {
+    let db = Db::new().await;
+    let codes = ["ZQC"];
+    sqlx::query(
+        "UPDATE station_samples SET polled_at = '2000-01-01Z' WHERE crs = ANY($1::bpchar[])",
+    )
+    .bind(&codes[..])
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    db.reset_freshness("station-samples").await;
+
+    let row = |id: &str, mode: Option<&str>| {
+        let mut row = serde_json::json!({
+            "service_id": id,
+            "operator": "ME",
+            "destination_crs": "LIV",
+            "scheduled": "12:00",
+            "estimated": "On time",
+            "is_cancelled": false,
+            "delay_minutes": 0,
+        });
+        if let Some(mode) = mode {
+            row["mode"] = mode.into();
+        }
+        row
+    };
+    let t1 = now_ms() - TimeDelta::minutes(10);
+    let body = serde_json::json!([{
+        "crs": "ZQC",
+        "polled_at": t1,
+        "departures": [
+            row("train", None),
+            row("bus", Some("bus")),
+            row("ferry", Some("ferry")),
+            // A word this writer has never heard of must not fail the snapshot.
+            row("odd", Some("hovercraft")),
+        ],
+    }]);
+    let entry = db.entry(SAMPLES, "station-samples", "mode", t1, &body);
+    assert!(matches!(db.apply(&entry).await, Ok(Handled::Applied)));
+
+    let rows = station_sample_rows(&db.pool, &codes).await;
+    assert_eq!(rows.len(), 1);
+    let departures = rows[0].2.as_array().unwrap();
+    let by_id = |id: &str| {
+        departures
+            .iter()
+            .find(|d| d["service_id"] == id)
+            .unwrap_or_else(|| panic!("no stored departure {id}"))
+    };
+    assert!(
+        by_id("train").get("mode").is_none(),
+        "a train carries no mode"
+    );
+    assert_eq!(by_id("bus")["mode"], "bus");
+    assert_eq!(by_id("ferry")["mode"], "ferry");
+    assert!(
+        by_id("odd")["mode"].is_string(),
+        "an unknown word is stored as the catch-all, not dropped or failed"
+    );
+
+    db.cleanup(
+        "DELETE FROM station_samples WHERE crs::text = ANY(string_to_array($1, ','))",
+        "ZQC",
+    )
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // tracked-stop-boards/1 (DS-127), on the station-samples stream
 
