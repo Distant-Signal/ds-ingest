@@ -70,6 +70,10 @@ pub(crate) struct Config {
     #[command(flatten)]
     pub metrics: ds_runtime::service_args::MetricsArgs,
 
+    // `HEARTBEAT_INTERVAL_SECS`: the INFO heartbeat line (docs/ingest-heartbeat.md).
+    #[command(flatten)]
+    pub heartbeat: heartbeat::HeartbeatArgs,
+
     /// Which transport this crate's `MovementFeed` uses. Only
     /// `redis-stream` remains; `kafka` was removed in Deploy C (PL-15a) and
     /// now fails startup. See `trust-consumer/src/config.rs`'s identical
@@ -292,6 +296,9 @@ pub(crate) mod tests {
             health_bind_url: String::new(),
             progress_stall_secs: 900,
             metrics_port: 9093,
+            heartbeat: heartbeat::HeartbeatArgs {
+                heartbeat_interval_secs: 0,
+            },
             metrics: ds_runtime::service_args::MetricsArgs {
                 metrics_enabled: false,
             },

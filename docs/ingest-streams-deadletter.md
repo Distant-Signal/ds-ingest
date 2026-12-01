@@ -50,6 +50,10 @@ source entry's id).
   (the oldest record's age, 0 when there is none).
 - `distant_signal_ingest_stream_bytes{stream}` includes the dead-letter
   stream's memory.
+- The writer, like every ingest service, logs a `heartbeat` line each
+  minute with how many entries it applied and its `idle_seconds`
+  ([ingest-heartbeat](ingest-heartbeat.md)), so a writer that stopped
+  applying reads differently from a quiet stream.
 
 ## Retention
 

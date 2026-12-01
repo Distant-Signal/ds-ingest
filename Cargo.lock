@@ -652,6 +652,7 @@ dependencies = [
  "durable-offsets",
  "flate2",
  "health-http",
+ "heartbeat",
  "ingest-stream",
  "metrics",
  "metrics-exporter-prometheus",
@@ -947,6 +948,7 @@ dependencies = [
  "ds-runtime",
  "ds-store",
  "health-http",
+ "heartbeat",
  "ingest-stream",
  "metrics",
  "movement-feed",
@@ -1174,6 +1176,15 @@ dependencies = [
  "axum",
  "ds-runtime",
  "metrics",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "heartbeat"
+version = "0.1.0"
+dependencies = [
+ "clap",
  "tokio",
  "tracing",
 ]
@@ -1502,6 +1513,7 @@ dependencies = [
  "ds-runtime",
  "ds-store",
  "health-http",
+ "heartbeat",
  "ingest-stream",
  "metrics",
  "metrics-exporter-prometheus",
@@ -1816,6 +1828,7 @@ dependencies = [
  "clap",
  "ds-runtime",
  "health-http",
+ "heartbeat",
  "metrics",
  "redis",
  "tokio",
@@ -1834,6 +1847,7 @@ dependencies = [
  "ds-runtime",
  "durable-offsets",
  "health-http",
+ "heartbeat",
  "metrics",
  "metrics-exporter-prometheus",
  "rdkafka",
@@ -3397,6 +3411,7 @@ dependencies = [
  "ds-runtime",
  "ds-store",
  "health-http",
+ "heartbeat",
  "metrics",
  "movement-feed",
  "serde",
@@ -3420,6 +3435,7 @@ dependencies = [
  "ds-runtime",
  "ds-store",
  "health-http",
+ "heartbeat",
  "metrics",
  "metrics-exporter-prometheus",
  "movement-feed",

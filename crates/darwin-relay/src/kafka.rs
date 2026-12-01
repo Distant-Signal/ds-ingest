@@ -114,14 +114,20 @@ impl RelayContext {
 
 impl ClientContext for RelayContext {
     fn stats(&self, statistics: Statistics) {
+        let mut total_lag: Option<i64> = None;
         for topic in statistics.topics.values() {
             for (partition, stats) in &topic.partitions {
                 // -1 is librdkafka's internal UA partition; a lag of -1 is
                 // "not known yet".
                 if *partition >= 0 && stats.consumer_lag >= 0 {
                     metrics::set_consumer_lag(*partition, stats.consumer_lag);
+                    total_lag = Some(total_lag.unwrap_or(0).saturating_add(stats.consumer_lag));
                 }
             }
+        }
+        // The heartbeat's lag: the sum over the partitions, when any is known.
+        if let Some(total) = total_lag {
+            heartbeat::set_lag(total);
         }
     }
 

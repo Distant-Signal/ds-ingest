@@ -13,6 +13,7 @@ members = [
     "crates/trust-backlog-consumer",
     "crates/full-coverage-consumer",
     "crates/movement-feed",
+    "crates/heartbeat",
 ]
 
 # ds-core's crates (repo split spec §5.2): git dependencies on the public

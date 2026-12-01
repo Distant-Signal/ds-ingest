@@ -46,6 +46,7 @@ pub(crate) fn set_consumer_lag(partition: i32, lag: i64) {
 
 pub(crate) fn records_committed(count: usize) {
     metrics::counter!(metric_name(RECORDS_COMMITTED)).increment(count as u64);
+    heartbeat::record(count as u64);
 }
 
 /// The counter at 0 and the assignment gauge at 0 (nothing is assigned

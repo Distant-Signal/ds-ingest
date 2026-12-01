@@ -20,6 +20,7 @@ dotenvy = "0.15.7"
 # gate.
 ds-store = { workspace = true }
 health-http = { workspace = true }
+heartbeat = { path = "../heartbeat" }
 metrics = "0.24"
 movement-feed = { path = "../movement-feed" }
 serde = { version = "1.0.229", features = ["derive"] }

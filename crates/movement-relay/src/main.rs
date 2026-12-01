@@ -49,6 +49,8 @@ async fn run() -> anyhow::Result<()> {
         ds_runtime::metrics::install(config.metrics_port)?;
         kafka_metrics::register();
     }
+    // One INFO line per interval: alive, items done, idle time (docs/ingest-heartbeat.md).
+    let _heartbeat = heartbeat::spawn(config.heartbeat.interval());
 
     // Readiness (`/healthz`) stays "confirmed Kafka partition assignment"
     // (`health::RelayContext`); liveness (`/livez`) is loop progress only, so

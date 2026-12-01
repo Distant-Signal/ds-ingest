@@ -74,6 +74,10 @@ pub(crate) struct Config {
     pub metrics_port: u16,
     #[arg(long, env, default_value_t = true)]
     pub metrics_enabled: bool,
+
+    // `HEARTBEAT_INTERVAL_SECS`: the INFO heartbeat line (docs/ingest-heartbeat.md).
+    #[command(flatten)]
+    pub heartbeat: heartbeat::HeartbeatArgs,
     /// How often the leading-indicator lag gauge (`main::stream_lag_loop`)
     /// polls `XINFO GROUPS` for both downstream groups. UNRESEARCHED
     /// starting figure, same posture as every other first-guess cadence

@@ -386,7 +386,11 @@ impl WriterHandler {
 
 impl Handler for WriterHandler {
     async fn handle(&self, entry: &StreamEntry) -> Result<Handled, HandlerError> {
-        self.apply(entry).await
+        let handled = self.apply(entry).await;
+        if handled.is_ok() {
+            heartbeat::record(1);
+        }
+        handled
     }
 
     /// A schema and version with a handler in the registry `handle` dispatches

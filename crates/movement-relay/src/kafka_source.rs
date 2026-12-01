@@ -777,6 +777,9 @@ fn test_config() -> Config {
         progress_stall_secs: 900,
         metrics_port: 9094,
         metrics_enabled: false,
+        heartbeat: heartbeat::HeartbeatArgs {
+            heartbeat_interval_secs: 0,
+        },
         stream_lag_poll_secs: 30,
         movement_stream_maxlen: crate::config::DEFAULT_STREAM_MAXLEN,
         movement_consumer_groups: Vec::new(),

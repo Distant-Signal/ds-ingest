@@ -55,6 +55,8 @@ async fn run() -> anyhow::Result<()> {
         ds_runtime::metrics::install(config.metrics_port)?;
         metrics::register();
     }
+    // One INFO line per interval: alive, items done, idle time (docs/ingest-heartbeat.md).
+    let _heartbeat = heartbeat::spawn(config.heartbeat.interval());
 
     let (ready, progress) = health_http::spawn_with_progress(
         config.health.health_bind_url.clone(),
@@ -113,6 +115,7 @@ async fn run() -> anyhow::Result<()> {
             cycle = relay::run_cycle(&mut source, &mut sink, limits) => match cycle {
                 Ok(relay::Cycle::Committed { records, rows }) => {
                     tracing::debug!(records, rows, "relayed a batch");
+                    heartbeat::record(records as u64);
                     progress.beat();
                 }
                 // A failed receive is retried (Kafka reconnects itself); a

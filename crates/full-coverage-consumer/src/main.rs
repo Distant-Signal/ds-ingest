@@ -135,6 +135,8 @@ async fn run() -> anyhow::Result<()> {
     if config.metrics.metrics_enabled {
         ds_runtime::metrics::install(config.metrics_port)?;
     }
+    // One INFO line per interval: alive, items done, idle time (docs/ingest-heartbeat.md).
+    let _heartbeat = heartbeat::spawn(config.heartbeat.interval());
     init_metrics();
     // Plan 3a.8: each stats write goes to ds:ingest:full-coverage (`sink.rs`).
     let stats_sink = sink::StatsSink::from_config(&config)?;

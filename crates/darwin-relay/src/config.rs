@@ -105,6 +105,10 @@ pub(crate) struct Config {
     pub health: ds_runtime::service_args::HealthArgs,
     #[command(flatten)]
     pub metrics: ds_runtime::service_args::MetricsArgs,
+
+    // `HEARTBEAT_INTERVAL_SECS`: the INFO heartbeat line (docs/ingest-heartbeat.md).
+    #[command(flatten)]
+    pub heartbeat: heartbeat::HeartbeatArgs,
     #[arg(long, env, default_value_t = 9095)]
     pub metrics_port: u16,
 }
