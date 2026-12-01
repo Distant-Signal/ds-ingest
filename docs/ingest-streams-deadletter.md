@@ -201,3 +201,36 @@ absent for a train; any other word reads as `other`), ds-core v0.20.0's
 unchanged, and an unknown word does not dead-letter the snapshot. A writer
 older than v0.20.0 silently drops the field and stores a bus as a train, so
 the writer must be deployed before any poller emits a mode.
+
+## `station-sample-failures/1` and `truncated_to`
+
+poller-ldbws sends one `station-sample-failures/1` entry per station whose
+board it could not fetch, on `ds:ingest:station-samples` (so no ACL change).
+Each row is a ds-core v0.22.0 `StationSampleFailure` (`crs`, `failed_at`,
+`reason`: `network`, `timeout`, `rate_limited`, `upstream_error` or `other`; an
+unknown word reads as `other`, so it never dead-letters the snapshot). The
+writer applies the batch in the same transaction as every other snapshot
+handler, with `ds_store::samples::record_sample_failure_on`, which writes only
+`station_sample_failures`: **a failure never overwrites the last good
+`station_samples` row**, its `departures` or its `polled_at`. A newer failure
+extends the station's run, and an older or repeated one is a no-op, so the
+handler needs no ordering guard. `failed_at` is clamped to the writer's
+`now() + 2 min` like every observed time. A row the database refuses (a CRS
+longer than three characters) is isolated and dead-lettered as
+`rejected_rows` while the rest of the batch commits.
+
+A failure is not "data as of", so the handler records no `ingest_freshness`
+source. A later good sample supersedes the failure with no write on the
+success side: readers (`ds_store::samples::station_board_gaps_on`, and the
+api's own queries) count a failure only while it is newer than the sample's
+`polled_at`.
+
+`station-samples/1` carries an optional `truncated_to` (the `numRows` the
+poller fell back to; absent is a full board). It rides the typed
+`StationSample`, and `upsert_station_samples_on` writes
+`station_samples.truncated_to` on every upsert, so a later full board clears
+it. The table, its grants (writer: select, insert, update; api: select) and the
+column arrive with the `ds-migrate` pin at v0.22.0 or later: pin the migrate
+image first, then this writer, and only then poller-ldbws, or its failure
+entries dead-letter as an unknown schema. See ds-core's
+docs/station-board-gaps.md.

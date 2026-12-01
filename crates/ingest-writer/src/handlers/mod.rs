@@ -468,6 +468,7 @@ mod tests {
                 "ioi-station-samples/1",
                 "ioi-stations/1",
                 "station-full-coverage-samples/1",
+                "station-sample-failures/1",
                 "station-samples/1",
                 "tfl-line-routes/1",
                 "tfl-line-status/1",

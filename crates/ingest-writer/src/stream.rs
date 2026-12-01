@@ -107,11 +107,13 @@ pub const STREAMS: [StreamSpec; 12] = [
         name: "station-samples",
         stream: streams::STATION_SAMPLES,
         // poller-ldbws's tracked-stop lane rides the same stream (DS-127),
-        // and its arrivals sub-lane (DS-152).
+        // and its arrivals sub-lane (DS-152); so do its failed board fetches
+        // (DS-638).
         schemas: &[
             "station-samples",
             common::TRACKED_STOP_BOARDS_SCHEMA,
             common::TRACKED_STOP_ARRIVAL_BOARDS_SCHEMA,
+            common::STATION_SAMPLE_FAILURES_SCHEMA,
         ],
     },
     StreamSpec {
