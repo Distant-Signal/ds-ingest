@@ -1,5 +1,7 @@
 //! The snapshot handlers (plan 3a.6, spec §7.4 and §7.8): `station-samples/1`,
-//! `tracked-stop-boards/1` and `tracked-stop-arrival-boards/1` on
+//! `tracked-stop-boards/1`, `tracked-stop-arrival-boards/1` and
+//! `station-sample-failures/1` (a failed board fetch, recorded without touching
+//! the last good sample and without an `ingest_freshness` source) on
 //! `ds:ingest:station-samples`, and `full-coverage-stats/1`,
 //! `full-coverage-window-stats/1` and `station-full-coverage-samples/1` on
 //! `ds:ingest:full-coverage`.
@@ -23,7 +25,9 @@
 //! - **per-row isolation**: the batch runs in a savepoint, and only on a
 //!   data error is it retried a row at a time (`apply_batch`);
 //! - **freshness as "data as of"**: `record_ingest(source, produced_at)`,
-//!   which never moves backwards (`ds_store::samples::sources`);
+//!   which never moves backwards (`ds_store::samples::sources`); not for
+//!   `station-sample-failures/1`, which has no source and no guard (the store
+//!   call ignores an older or repeated failure);
 //! - `full-coverage-window-stats/1` is validated as the api route validates
 //!   it (`full_coverage_window::validate`): an invalid row is the whole
 //!   entry's fault (poison), as it is a 400 for the route.
@@ -61,6 +65,7 @@ use std::sync::{Arc, LazyLock};
 use chrono::{DateTime, Utc};
 use common::{
     FullCoverageLineStatsRow, FullCoverageWindowStatsRow, StationFullCoverageSample, StationSample,
+    StationSampleFailure,
 };
 use ds_store::samples::{self, RowWrites, SourceOrdering, full_coverage_window, sources};
 use ingest_stream::{HandlerError, SchemaId, StreamEntry};
@@ -115,8 +120,9 @@ type WriteFn<T> = for<'c> fn(
 
 /// One snapshot schema's handler. See the module docs.
 pub struct Snapshot<T> {
-    /// The `ingest_freshness` source.
-    source: &'static str,
+    /// The `ingest_freshness` source; `None` for a schema that is not
+    /// "data as of" (a recorded failure).
+    source: Option<&'static str>,
     /// Clamps the row's own observed time in place (none for line stats).
     observe: fn(&mut T, &Observed),
     /// Refuses a body the api route would refuse (a 400): poison.
@@ -167,8 +173,10 @@ where
                 })
             })
             .await?;
-            if outcome.applied > 0 {
-                ds_store::freshness::record_ingest(conn, self.source, Some(produced_at))
+            if let Some(source) = self.source
+                && outcome.applied > 0
+            {
+                ds_store::freshness::record_ingest(conn, source, Some(produced_at))
                     .await
                     .map_err(|err| classify_anyhow(&err))?;
             }
@@ -221,6 +229,10 @@ pub fn handlers(options: Options) -> Vec<(SchemaId, Arc<dyn SchemaHandler>)> {
             Arc::new(tracked_stop_arrival_boards()),
         ),
         (
+            schema(common::STATION_SAMPLE_FAILURES_SCHEMA),
+            Arc::new(station_sample_failures()),
+        ),
+        (
             schema("full-coverage-stats"),
             Arc::new(full_coverage_stats()),
         ),
@@ -244,13 +256,37 @@ static STATION_SAMPLES_GUARD: LazyLock<String> =
 /// `station-samples/1`.
 pub fn station_samples() -> Snapshot<StationSample> {
     Snapshot {
-        source: sources::STATION_SAMPLES,
+        source: Some(sources::STATION_SAMPLES),
         observe: |row, observed| row.polled_at = observed.observed_at(Some(row.polled_at)),
         validate: no_validation,
         write: |conn, rows, _, _| {
             Box::pin(async move {
                 samples::upsert_station_samples_on(conn, rows, Some(&STATION_SAMPLES_GUARD)).await
             })
+        },
+        options: Options::default(),
+        rows: PhantomData,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// station-sample-failures/1 → station_sample_failures (DS-638). poller-ldbws
+// sends one per station whose board it could not fetch, on the station-samples
+// stream. It is not "data as of", so it records no `ingest_freshness` source,
+// and it never touches `station_samples`: the last good board stays. There is
+// no ordering guard here: `record_sample_failure_on` ignores an older or
+// repeated `failed_at` itself and restarts the run after a good sample.
+
+/// `station-sample-failures/1`.
+pub fn station_sample_failures() -> Snapshot<StationSampleFailure> {
+    Snapshot {
+        source: None,
+        // Clamped like every observed time, so a far-future `failed_at`
+        // cannot pin the row ahead of every later failure.
+        observe: |row, observed| row.failed_at = observed.observed_at(Some(row.failed_at)),
+        validate: no_validation,
+        write: |conn, rows, _, _| {
+            Box::pin(async move { samples::record_sample_failure_on(conn, rows).await })
         },
         options: Options::default(),
         rows: PhantomData,
@@ -268,7 +304,7 @@ static TRACKED_STOP_BOARDS_GUARD: LazyLock<String> =
 /// `tracked-stop-boards/1`.
 pub fn tracked_stop_boards() -> Snapshot<common::TrackedStopBoard> {
     Snapshot {
-        source: sources::TRACKED_STOP_BOARDS,
+        source: Some(sources::TRACKED_STOP_BOARDS),
         observe: |row, observed| row.polled_at = observed.observed_at(Some(row.polled_at)),
         validate: no_validation,
         write: |conn, rows, _, _| {
@@ -293,7 +329,7 @@ static TRACKED_STOP_ARRIVAL_BOARDS_GUARD: LazyLock<String> =
 /// `tracked-stop-arrival-boards/1`.
 pub fn tracked_stop_arrival_boards() -> Snapshot<common::TrackedStopArrivalBoard> {
     Snapshot {
-        source: sources::TRACKED_STOP_ARRIVAL_BOARDS,
+        source: Some(sources::TRACKED_STOP_ARRIVAL_BOARDS),
         observe: |row, observed| row.polled_at = observed.observed_at(Some(row.polled_at)),
         validate: no_validation,
         write: |conn, rows, _, _| {
@@ -334,7 +370,7 @@ static STATION_FULL_COVERAGE_DERIVED_GUARD: LazyLock<String> = LazyLock::new(|| 
 /// module docs).
 pub fn station_full_coverage_samples(options: Options) -> Snapshot<StationFullCoverageSample> {
     Snapshot {
-        source: sources::STATION_FULL_COVERAGE_SAMPLES,
+        source: Some(sources::STATION_FULL_COVERAGE_SAMPLES),
         observe: |row, observed| row.resolved_at = observed.observed_at(Some(row.resolved_at)),
         validate: no_validation,
         write: |conn, rows, _, options| {
@@ -362,7 +398,7 @@ static FULL_COVERAGE_STATS_GUARD: LazyLock<String> =
 /// `full-coverage-stats/1`.
 pub fn full_coverage_stats() -> Snapshot<FullCoverageLineStatsRow> {
     Snapshot {
-        source: sources::FULL_COVERAGE_STATS,
+        source: Some(sources::FULL_COVERAGE_STATS),
         observe: |_, _| {},
         validate: no_validation,
         write: |conn, rows, produced_at, _| {
@@ -393,7 +429,7 @@ static FULL_COVERAGE_WINDOW_GUARD: LazyLock<String> =
 /// `full-coverage-window-stats/1`.
 pub fn full_coverage_window_stats() -> Snapshot<FullCoverageWindowStatsRow> {
     Snapshot {
-        source: sources::FULL_COVERAGE_WINDOW_STATS,
+        source: Some(sources::FULL_COVERAGE_WINDOW_STATS),
         observe: |row, observed| row.computed_at = observed.observed_at(Some(row.computed_at)),
         validate: |rows| full_coverage_window::validate(rows).map_err(|err| err.to_string()),
         write: |conn, rows, _, _| {
@@ -439,5 +475,22 @@ mod tests {
             STATION_FULL_COVERAGE_DERIVED_GUARD
                 .contains(samples::STATION_FULL_COVERAGE_RESOLVED_AT_SQL)
         );
+    }
+
+    #[test]
+    fn a_failure_batch_decodes_and_an_unknown_reason_reads_as_other() {
+        let rows: Vec<StationSampleFailure> = serde_json::from_value(serde_json::json!([
+            {"crs": "PAD", "failed_at": "2026-12-01T10:00:00Z", "reason": "timeout"},
+            {"crs": "RDG", "failed_at": "2026-12-01T10:00:00Z", "reason": "cosmic_rays"},
+        ]))
+        .unwrap();
+        assert_eq!(rows[0].reason, common::StationFetchFailure::Timeout);
+        assert_eq!(rows[1].reason, common::StationFetchFailure::Other);
+    }
+
+    #[test]
+    fn the_failure_handler_records_no_freshness_source() {
+        assert!(station_sample_failures().source.is_none());
+        assert!(station_samples().source.is_some());
     }
 }

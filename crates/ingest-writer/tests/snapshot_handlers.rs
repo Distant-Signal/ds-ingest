@@ -174,6 +174,7 @@ fn station_sample(crs: &str, polled_at: DateTime<Utc>, delay: &str) -> StationSa
             }))
             .unwrap(),
         ],
+        truncated_to: None,
     }
 }
 
@@ -347,6 +348,232 @@ async fn station_samples_carry_departure_mode_through() {
         "ZQC",
     )
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// station-samples/1 `truncated_to` and station-sample-failures/1 (DS-638)
+
+fn failure(crs: &str, failed_at: DateTime<Utc>, reason: &str) -> serde_json::Value {
+    serde_json::json!({"crs": crs, "failed_at": failed_at, "reason": reason})
+}
+
+type FailureRow = (DateTime<Utc>, DateTime<Utc>, i32, String);
+
+async fn failure_row(pool: &PgPool, crs: &str) -> Option<FailureRow> {
+    sqlx::query_as(
+        "SELECT first_failed_at, last_failed_at, consecutive_failures, last_reason \
+         FROM station_sample_failures WHERE crs = $1::bpchar",
+    )
+    .bind(crs)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+async fn truncated_to(pool: &PgPool, crs: &str) -> Option<i16> {
+    sqlx::query_scalar("SELECT truncated_to FROM station_samples WHERE crs = $1::bpchar")
+        .bind(crs)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Fixture reset through the owner (best effort): the failures table and the
+/// samples of `crs`.
+async fn reset_gap_fixtures(db: &Db, crs: &[&str]) {
+    for table in ["station_sample_failures", "station_samples"] {
+        let _ = sqlx::query(&format!(
+            "DELETE FROM {table} WHERE crs = ANY($1::bpchar[])"
+        ))
+        .bind(crs)
+        .execute(&db.admin)
+        .await;
+    }
+    // Where the delete is not allowed, at least move any earlier run's sample back.
+    let _ = sqlx::query(
+        "UPDATE station_samples SET polled_at = '2000-01-01Z' WHERE crs = ANY($1::bpchar[])",
+    )
+    .bind(crs)
+    .execute(&db.pool)
+    .await;
+    db.reset_freshness("station-samples").await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live database; run with DATABASE_URL set and --ignored"]
+async fn a_failure_batch_is_recorded_without_touching_the_sample_or_freshness() {
+    let db = Db::new().await;
+    let codes = ["ZQP", "ZQR"];
+    reset_gap_fixtures(&db, &codes).await;
+
+    // A good sample first: a failure must leave it exactly as it is.
+    let t0 = now_ms() - TimeDelta::minutes(60);
+    let good = db.entry(
+        SAMPLES,
+        "station-samples",
+        "gap-good",
+        t0,
+        &[station_sample("ZQP", t0, "1")],
+    );
+    assert!(matches!(db.apply(&good).await, Ok(Handled::Applied)));
+    let sample_before = station_sample_rows(&db.pool, &["ZQP"]).await;
+    let freshness_before = db.freshness("station-samples").await;
+
+    // An unknown reason word reads as `other` and does not poison the batch.
+    let t1 = t0 + TimeDelta::minutes(10);
+    let entry = db.entry(
+        SAMPLES,
+        common::STATION_SAMPLE_FAILURES_SCHEMA,
+        "gap-f1",
+        t1,
+        &[failure("ZQP", t1, "timeout"), failure("ZQR", t1, "cosmic")],
+    );
+    assert!(matches!(db.apply(&entry).await, Ok(Handled::Applied)));
+    assert!(matches!(db.apply(&entry).await, Ok(Handled::Duplicate)));
+    assert_eq!(
+        failure_row(&db.pool, "ZQP").await,
+        Some((t1, t1, 1, "timeout".to_owned()))
+    );
+    assert_eq!(failure_row(&db.pool, "ZQR").await.unwrap().3, "other");
+
+    // The last good board and its freshness are untouched.
+    assert_eq!(station_sample_rows(&db.pool, &["ZQP"]).await, sample_before);
+    assert_eq!(db.freshness("station-samples").await, freshness_before);
+
+    // A newer failure extends the run; a duplicate (same time, new key) and
+    // an older one change nothing.
+    let t2 = t1 + TimeDelta::minutes(5);
+    let newer = db.entry(
+        SAMPLES,
+        common::STATION_SAMPLE_FAILURES_SCHEMA,
+        "gap-f2",
+        t2,
+        &[failure("ZQP", t2, "rate_limited")],
+    );
+    assert!(matches!(db.apply(&newer).await, Ok(Handled::Applied)));
+    let extended = failure_row(&db.pool, "ZQP").await;
+    assert_eq!(extended, Some((t1, t2, 2, "rate_limited".to_owned())));
+    for (key, at, reason) in [
+        ("gap-f2b", t2, "network"),
+        ("gap-f1b", t1 + TimeDelta::minutes(1), "network"),
+    ] {
+        let again = db.entry(
+            SAMPLES,
+            common::STATION_SAMPLE_FAILURES_SCHEMA,
+            key,
+            at,
+            &[failure("ZQP", at, reason)],
+        );
+        assert!(matches!(db.apply(&again).await, Ok(Handled::Applied)));
+        assert_eq!(failure_row(&db.pool, "ZQP").await, extended);
+    }
+
+    // The gap is reported while the failure is newer than the sample.
+    let mut conn = db.pool.acquire().await.unwrap();
+    let gaps = ds_store::samples::station_board_gaps_on(&mut conn, &["ZQP".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(gaps[0].polled_at, Some(t0));
+    assert_eq!(gaps[0].failure.as_ref().unwrap().consecutive_failures, 2);
+
+    // A later good sample supersedes the failure with no success-side write,
+    // and the next failure restarts the run at 1.
+    let t3 = t2 + TimeDelta::minutes(5);
+    let recovered = db.entry(
+        SAMPLES,
+        "station-samples",
+        "gap-good2",
+        t3,
+        &[station_sample("ZQP", t3, "2")],
+    );
+    assert!(matches!(db.apply(&recovered).await, Ok(Handled::Applied)));
+    let gaps = ds_store::samples::station_board_gaps_on(&mut conn, &["ZQP".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(gaps[0].polled_at, Some(t3));
+    assert_eq!(gaps[0].failure, None);
+    let t4 = t3 + TimeDelta::minutes(5);
+    let restart = db.entry(
+        SAMPLES,
+        common::STATION_SAMPLE_FAILURES_SCHEMA,
+        "gap-f3",
+        t4,
+        &[failure("ZQP", t4, "timeout")],
+    );
+    assert!(matches!(db.apply(&restart).await, Ok(Handled::Applied)));
+    assert_eq!(
+        failure_row(&db.pool, "ZQP").await,
+        Some((t4, t4, 1, "timeout".to_owned()))
+    );
+    drop(conn);
+
+    reset_gap_fixtures(&db, &codes).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live database; run with DATABASE_URL set and --ignored"]
+async fn a_failure_with_a_refused_crs_does_not_poison_the_batch() {
+    let db = Db::new().await;
+    reset_gap_fixtures(&db, &["ZQS"]).await;
+    let at = now_ms() - TimeDelta::minutes(1);
+    let entry = db.entry(
+        SAMPLES,
+        common::STATION_SAMPLE_FAILURES_SCHEMA,
+        "gap-bad",
+        at,
+        &[
+            failure("ZQS", at, "network"),
+            failure("ZQSXX", at, "network"),
+        ],
+    );
+    let Ok(Handled::PartiallyRejected { rejected, .. }) = db.apply(&entry).await else {
+        panic!("expected PartiallyRejected");
+    };
+    let rejected: Vec<common::StationSampleFailure> = serde_json::from_str(rejected.get()).unwrap();
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].crs, "ZQSXX");
+    assert!(failure_row(&db.pool, "ZQS").await.is_some());
+    reset_gap_fixtures(&db, &["ZQS"]).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live database; run with DATABASE_URL set and --ignored"]
+async fn station_samples_store_truncated_to_and_an_old_format_sample_stores_null() {
+    let db = Db::new().await;
+    reset_gap_fixtures(&db, &["ZQT"]).await;
+
+    // An old-format body (no `truncated_to` key at all) applies and stores NULL.
+    let t1 = now_ms() - TimeDelta::minutes(15);
+    let old_format = serde_json::json!([{
+        "crs": "ZQT",
+        "polled_at": t1,
+        "departures": [],
+    }]);
+    let entry = db.entry(SAMPLES, "station-samples", "trunc-old", t1, &old_format);
+    assert!(matches!(db.apply(&entry).await, Ok(Handled::Applied)));
+    assert_eq!(truncated_to(&db.pool, "ZQT").await, None);
+
+    // A cut-down board stores the row count it was cut to.
+    let t2 = t1 + TimeDelta::minutes(5);
+    let mut cut = station_sample("ZQT", t2, "1");
+    cut.truncated_to = Some(5);
+    let entry = db.entry(SAMPLES, "station-samples", "trunc-5", t2, &[cut]);
+    assert!(matches!(db.apply(&entry).await, Ok(Handled::Applied)));
+    assert_eq!(truncated_to(&db.pool, "ZQT").await, Some(5));
+
+    // A later full board clears it.
+    let t3 = t2 + TimeDelta::minutes(5);
+    let entry = db.entry(
+        SAMPLES,
+        "station-samples",
+        "trunc-full",
+        t3,
+        &[station_sample("ZQT", t3, "2")],
+    );
+    assert!(matches!(db.apply(&entry).await, Ok(Handled::Applied)));
+    assert_eq!(truncated_to(&db.pool, "ZQT").await, None);
+
+    reset_gap_fixtures(&db, &["ZQT"]).await;
 }
 
 // ---------------------------------------------------------------------------
