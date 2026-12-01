@@ -407,7 +407,7 @@ async fn a_failure_batch_is_recorded_without_touching_the_sample_or_freshness() 
     reset_gap_fixtures(&db, &codes).await;
 
     // A good sample first: a failure must leave it exactly as it is.
-    let t0 = now_ms() - TimeDelta::minutes(20);
+    let t0 = now_ms() - TimeDelta::minutes(60);
     let good = db.entry(
         SAMPLES,
         "station-samples",
@@ -420,7 +420,7 @@ async fn a_failure_batch_is_recorded_without_touching_the_sample_or_freshness() 
     let freshness_before = db.freshness("station-samples").await;
 
     // An unknown reason word reads as `other` and does not poison the batch.
-    let t1 = now_ms() - TimeDelta::minutes(10);
+    let t1 = t0 + TimeDelta::minutes(10);
     let entry = db.entry(
         SAMPLES,
         common::STATION_SAMPLE_FAILURES_SCHEMA,
