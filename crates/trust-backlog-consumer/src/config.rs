@@ -108,6 +108,10 @@ pub(crate) struct Config {
     #[command(flatten)]
     pub metrics: ds_runtime::service_args::MetricsArgs,
 
+    // `HEARTBEAT_INTERVAL_SECS`: the INFO heartbeat line (docs/ingest-heartbeat.md).
+    #[command(flatten)]
+    pub heartbeat: heartbeat::HeartbeatArgs,
+
     /// Global kill switch for
     /// `common::trust_timestamp::parse_trust_epoch_millis_pair`'s
     /// Europe/London-mislabelling correction. Identical field, reasoning,

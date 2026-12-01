@@ -87,6 +87,8 @@ async fn run() -> anyhow::Result<()> {
         // increase() sees the first rejection.
         ds_store::tracking::outbox::register_metrics();
     }
+    // One INFO line per interval: alive, items done, idle time (docs/ingest-heartbeat.md).
+    let _heartbeat = heartbeat::spawn(config.heartbeat.interval());
     ingest_writer::telemetry::export_stream_modes(&config.streams);
 
     let (ready, progress) = health_http::spawn_worker(&config.health);

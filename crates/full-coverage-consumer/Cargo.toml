@@ -21,6 +21,7 @@ dotenvy = "0.15.7"
 # schema gate.
 ds-store = { workspace = true }
 health-http = { workspace = true }
+heartbeat = { path = "../heartbeat" }
 # The stream sink (ingest architecture plan 3a.8): the
 # ds:ingest:full-coverage producer, and its Redis client. ingest-stream is
 # DB-free.

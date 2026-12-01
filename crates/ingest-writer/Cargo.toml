@@ -39,6 +39,7 @@ ds-runtime = { workspace = true, features = ["default", "postgres", "redis"] }
 # loop runner and the train-domain loops (`ds_store::loops`).
 ds-store = { workspace = true }
 health-http = { workspace = true }
+heartbeat = { path = "../heartbeat" }
 # The stream consumer runtime (plan 3a.3's Redis half, spec §7.7).
 ingest-stream = { workspace = true }
 # The writer's own gauges (`telemetry`: ingest_freshness).

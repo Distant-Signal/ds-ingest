@@ -89,7 +89,8 @@ Darwin Push Port from Kafka (`docs/darwin-pushport.md`). Every consumer
 counts stream gaps and dead letters; ds-deploy's
 `scripts/check-ingest-rollout.py` checks a deploy lost nothing. Runbooks:
 `docs/ingest-phase5-runbook.md`, `docs/movement-events-deadletter.md`,
-`docs/ingest-streams-deadletter.md`; the stream runtime is described in
+`docs/ingest-streams-deadletter.md`, `docs/ingest-heartbeat.md` (the
+per-minute `heartbeat` log line every service writes); the stream runtime is described in
 distant-signal's `docs/ingest-stream-runtime.md`.
 
 ## Conventions

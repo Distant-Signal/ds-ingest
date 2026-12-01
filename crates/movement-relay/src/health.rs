@@ -38,8 +38,14 @@ impl ClientContext for RelayContext {
                 .iter()
                 .map(|(partition, stats)| (*partition, stats.consumer_lag))
         });
+        let mut total_lag: Option<i64> = None;
         for (partition, lag) in kafka_metrics::lag_samples(partitions) {
             kafka_metrics::set_consumer_lag(partition, lag);
+            total_lag = Some(total_lag.unwrap_or(0).saturating_add(lag));
+        }
+        // The heartbeat's lag: the sum over the partitions, when any is known.
+        if let Some(total) = total_lag {
+            heartbeat::set_lag(total);
         }
     }
 }

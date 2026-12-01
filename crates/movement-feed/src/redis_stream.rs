@@ -1109,6 +1109,7 @@ impl MovementFeed for RedisStreamMovementFeed {
         for id in ids {
             self.cursor.acked(id);
         }
+        heartbeat::record(self.pending.len() as u64);
         self.pending.clear();
         Ok(())
     }

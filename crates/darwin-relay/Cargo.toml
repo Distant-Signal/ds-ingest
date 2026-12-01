@@ -23,6 +23,7 @@ dotenvy = "0.15.7"
 durable-offsets = { path = "../durable-offsets" }
 flate2 = "1"
 health-http = { workspace = true }
+heartbeat = { path = "../heartbeat" }
 ingest-stream = { workspace = true }
 metrics = "0.24"
 # Same features as movement-relay: SASL_SSL against RDM's brokers.

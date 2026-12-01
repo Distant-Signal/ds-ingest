@@ -231,6 +231,10 @@ pub struct Config {
     #[command(flatten)]
     pub metrics: ds_runtime::service_args::MetricsArgs,
 
+    // `HEARTBEAT_INTERVAL_SECS`: the INFO heartbeat line (docs/ingest-heartbeat.md).
+    #[command(flatten)]
+    pub heartbeat: heartbeat::HeartbeatArgs,
+
     /// `/livez` (every loop making progress) and `/healthz` (also 503 until
     /// the database pool is up). SVC-08/INF-5.
     #[command(flatten)]

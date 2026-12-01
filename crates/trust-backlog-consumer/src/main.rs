@@ -76,6 +76,8 @@ async fn run() -> anyhow::Result<()> {
     if config.metrics.metrics_enabled {
         ds_runtime::metrics::install(config.metrics_port)?;
     }
+    // One INFO line per interval: alive, items done, idle time (docs/ingest-heartbeat.md).
+    let _heartbeat = heartbeat::spawn(config.heartbeat.interval());
     // Register the stream-gap counter at 0 so the DistantSignalStreamGap
     // alert can use a plain `increase()`: a counter that only appears on its
     // first increment has no increase to see.
