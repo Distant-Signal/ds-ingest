@@ -211,6 +211,72 @@ rather than where it left off: with `latest`, the records in between were
 skipped. The first start of a new consumer group counts one
 `no_committed_offset` per partition.
 
+## Stall watchdog (DS-911)
+
+From 2026-12-05 to 2026-12-11 the topic went completely silent (no
+documents and no heartbeats) five times, each time starting in the normal
+nightly gap (about 02:10 to 02:50 UTC) and not resuming for hours or days,
+while the relay showed lag 0 and no errors. `/livez` treats a silent topic
+as idle, so it passed. Two causes look the same from the relay: RDM stopped
+producing, or the librdkafka consumer wedged. The watchdog tells them apart
+by experiment. It is **off by default** and never fails `/livez` or
+`/healthz` (a restart storm is worse); the silence age is only logged and
+exported as a gauge.
+
+| Env | Default | Meaning |
+|---|---|---|
+| `DARWIN_STALL_WATCHDOG_MODE` | `off` | `off`, `observe` or `rebuild` |
+| `DARWIN_STALL_MINUTES` | `20` | no record of any kind (heartbeats count) for longer than this is a stall; clamped to 1..=1440 |
+| `DARWIN_STALL_QUIET_START_UTC` | `02:00` | start of the nightly window, `HH:MM` UTC |
+| `DARWIN_STALL_QUIET_END_UTC` | `03:00` | end of it (may wrap midnight; equal ends switch the window off) |
+| `DARWIN_STALL_QUIET_MINUTES` | `90` | the stall limit inside the window; never below `DARWIN_STALL_MINUTES` |
+| `DARWIN_STALL_REBUILD_MIN_INTERVAL_MINUTES` | `60` | at most one rebuild per this long |
+
+**`observe`** logs one WARN per episode (`darwin-relay: STALLED ...`) with the
+silence, the last record's time, whether the window applied, and librdkafka's
+last statistics (every 30 s: group and join state, assignment size, rebalance
+count, and per partition the fetch state, `rxmsgs`, `consumer_lag`, committed,
+application and high offsets), then an INFO "still stalled" every 10 minutes
+and an INFO line when records resume.
+
+**`rebuild`** does that and also destroys and recreates the rdkafka consumer,
+between batches, at most once per interval. The offsets already durable are
+stored and committed through the old consumer first; the new consumer joins
+the same group (`group.id`, `auto.offset.reset` unchanged) and resumes from the
+committed offset, never `earliest`. Offsets still held for the AOF fsync
+(`KAFKA_COMMIT_DELAY_SECS`) are not committed and are re-read: duplicates the
+writer's Darwin timestamp guards absorb, never a gap. Offsets are committed
+only after the batch is in Redis, as before.
+
+Metrics (all `distant_signal_darwin_relay_`; every series is registered at 0):
+
+- `stalls_total{action}`: `observe` counts episodes, `rebuild` counts
+  rebuilds.
+- `stalled`: 1 while a stall episode is open, until a record arrives.
+- `stall_recovered_total{action="rebuild"}`: records resumed within 5 minutes
+  of a rebuild. `{action="observe"}`: a stall ended with no rebuild made,
+  upstream resumed alone.
+- `stall_unrecovered_total{action="rebuild"}`: no record within 5 minutes of
+  a rebuild.
+- `silence_seconds`: time since the last record of any kind (only while the
+  watchdog is on).
+
+Reading it: run `rebuild` and watch the first stall after. `recovered{rebuild}`
+rising soon after `stalls{rebuild}` means the client was wedged and a rebuild
+un-wedges it. `unrecovered{rebuild}` rising with the rebuild's log showing the
+new consumer assigned and no records means the topic is silent upstream. Only a
+stall that ends with no rebuild (`recovered{observe}`) says nothing either way
+about the client. **It cannot recover messages RDM never published**: a
+silence upstream is a gap in Darwin's data that closes as Darwin re-sends each
+running train's state (see "First start").
+
+ds-deploy follow-up (a separate PR, after this image): `darwinRelay.stallWatchdog.*`
+values (`mode`, `minutes`, `quietStartUtc`, `quietEndUtc`, `quietMinutes`,
+`rebuildMinIntervalMinutes`) rendered as the six envs above on the darwin-relay
+Deployment (nothing is rendered while `mode` is `off`), and an alert on
+`distant_signal_darwin_relay_stalled == 1` for a few minutes, with a runbook in
+its alerts doc.
+
 ## Sampling `LateReason` (DS-512)
 
 DS keeps a service's cancel reason (`darwin_services.cancel_reason`) but not

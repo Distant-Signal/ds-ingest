@@ -48,6 +48,43 @@ pub(crate) const RESET_NO_COMMITTED_OFFSET: &str = "no_committed_offset";
 /// retention).
 pub(crate) const RESET_AFTER_ERROR: &str = "reset_after_error";
 
+/// `darwin_relay_stalls_total{action}`: stall watchdog actions
+/// (`observe`: a stall began; `rebuild`: the consumer was rebuilt).
+pub(crate) const STALLS: &str = "darwin_relay_stalls_total";
+/// `darwin_relay_stalled`: 1 while no record of any kind has arrived for
+/// longer than the watchdog's limit.
+pub(crate) const STALLED: &str = "darwin_relay_stalled";
+/// `darwin_relay_stall_recovered_total{action}`: stalls after which records
+/// resumed (`rebuild`: within five minutes of a rebuild; `observe`: with
+/// no rebuild made).
+pub(crate) const STALL_RECOVERED: &str = "darwin_relay_stall_recovered_total";
+/// `darwin_relay_stall_unrecovered_total{action}`: rebuilds after which no
+/// record arrived within five minutes.
+pub(crate) const STALL_UNRECOVERED: &str = "darwin_relay_stall_unrecovered_total";
+/// `darwin_relay_silence_seconds`: the time since the last record of any
+/// kind, while the watchdog runs.
+pub(crate) const SILENCE: &str = "darwin_relay_silence_seconds";
+
+pub(crate) fn stall(action: &'static str) {
+    metrics::counter!(metric_name(STALLS), "action" => action).increment(1);
+}
+
+pub(crate) fn stall_recovered(action: &'static str) {
+    metrics::counter!(metric_name(STALL_RECOVERED), "action" => action).increment(1);
+}
+
+pub(crate) fn stall_unrecovered(action: &'static str) {
+    metrics::counter!(metric_name(STALL_UNRECOVERED), "action" => action).increment(1);
+}
+
+pub(crate) fn set_stalled(stalled: bool) {
+    metrics::gauge!(metric_name(STALLED)).set(if stalled { 1.0 } else { 0.0 });
+}
+
+pub(crate) fn set_silence(silence: std::time::Duration) {
+    metrics::gauge!(metric_name(SILENCE)).set(silence.as_secs_f64());
+}
+
 pub(crate) fn record(outcome: &'static str) {
     metrics::counter!(metric_name(RECORDS), "outcome" => outcome).increment(1);
 }
@@ -98,6 +135,12 @@ pub(crate) fn register() {
     for reason in [RESET_NO_COMMITTED_OFFSET, RESET_AFTER_ERROR] {
         offset_resets(reason, 0);
     }
+    for action in ["observe", "rebuild"] {
+        metrics::counter!(metric_name(STALLS), "action" => action).increment(0);
+        metrics::counter!(metric_name(STALL_RECOVERED), "action" => action).increment(0);
+    }
+    metrics::counter!(metric_name(STALL_UNRECOVERED), "action" => "rebuild").increment(0);
+    set_stalled(false);
 }
 
 #[cfg(test)]
@@ -120,6 +163,28 @@ mod tests {
             metric_name(OFFSET_RESETS),
             "distant_signal_darwin_relay_offset_resets_total"
         );
+    }
+
+    /// The watchdog's series exist at 0 (and the gauge at 0) from the
+    /// start, and keep the names the alerts will read.
+    #[test]
+    fn stall_series_are_registered_at_zero() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, register);
+        let rendered = handle.render();
+        for series in [
+            "distant_signal_darwin_relay_stalls_total{action=\"observe\"} 0",
+            "distant_signal_darwin_relay_stalls_total{action=\"rebuild\"} 0",
+            "distant_signal_darwin_relay_stall_recovered_total{action=\"rebuild\"} 0",
+            "distant_signal_darwin_relay_stall_unrecovered_total{action=\"rebuild\"} 0",
+            "distant_signal_darwin_relay_stalled 0",
+        ] {
+            assert!(
+                rendered.contains(series),
+                "{series} missing from {rendered}"
+            );
+        }
     }
 
     /// Both reasons exist at 0, so an alert's `increase()` sees the first

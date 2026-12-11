@@ -2,8 +2,11 @@
 //! (`darwinRelay.*`; the Kafka values from the `distant-signal-darwin-pushport`
 //! Secret).
 
+use chrono::NaiveTime;
 use clap::Parser;
 use ds_runtime::secret::Secret;
+
+use crate::watchdog::{self, Mode};
 
 #[derive(Debug, Parser)]
 #[expect(
@@ -101,6 +104,30 @@ pub(crate) struct Config {
     #[arg(long, env, default_value_t = false)]
     pub darwin_late_reason_sampling: bool,
 
+    /// The stall watchdog (`watchdog`, docs/darwin-pushport.md): `off`
+    /// does nothing; `observe` logs and counts a stall (no record of any
+    /// kind for `DARWIN_STALL_MINUTES`); `rebuild` also recreates the Kafka
+    /// consumer.
+    #[arg(long, env, value_enum, default_value_t = Mode::Off)]
+    pub darwin_stall_watchdog_mode: Mode,
+    /// Silence, in minutes, that is a stall (clamped to 1 to 1440).
+    #[arg(long, env, default_value_t = 20)]
+    pub darwin_stall_minutes: u64,
+    /// The nightly window (`HH:MM`, UTC) where a gap is normal. Equal ends
+    /// switch the window off; the end may be before the start (it wraps
+    /// midnight).
+    #[arg(long, env, default_value = "02:00", value_parser = watchdog::parse_clock)]
+    pub darwin_stall_quiet_start_utc: NaiveTime,
+    #[arg(long, env, default_value = "03:00", value_parser = watchdog::parse_clock)]
+    pub darwin_stall_quiet_end_utc: NaiveTime,
+    /// Silence, in minutes, that is a stall inside the quiet window (at
+    /// least `DARWIN_STALL_MINUTES`).
+    #[arg(long, env, default_value_t = 90)]
+    pub darwin_stall_quiet_minutes: u64,
+    /// The least time, in minutes, between two consumer rebuilds.
+    #[arg(long, env, default_value_t = 60)]
+    pub darwin_stall_rebuild_min_interval_minutes: u64,
+
     #[command(flatten)]
     pub health: ds_runtime::service_args::HealthArgs,
     #[command(flatten)]
@@ -177,6 +204,74 @@ mod tests {
             parse(&["--kafka-commit-delay-secs", "0"]).kafka_commit_delay_secs,
             0
         );
+    }
+
+    /// The watchdog is off unless asked for, with the DS-911 limits.
+    #[test]
+    fn the_stall_watchdog_is_off_by_default() {
+        let params = watchdog::Params::from_config(&parse(&[]));
+        assert_eq!(params.mode, Mode::Off);
+        assert_eq!(params.stall.as_secs(), 20 * 60);
+        assert_eq!(params.quiet_limit.as_secs(), 90 * 60);
+        assert_eq!(params.rebuild_min_interval.as_secs(), 60 * 60);
+        let (start, end) = params.quiet.expect("a default window");
+        assert_eq!(
+            (start.to_string(), end.to_string()),
+            ("02:00:00".into(), "03:00:00".into())
+        );
+    }
+
+    #[test]
+    fn the_stall_settings_parse_and_clamp() {
+        let config = parse(&[
+            "--darwin-stall-watchdog-mode",
+            "rebuild",
+            "--darwin-stall-minutes",
+            "0",
+            "--darwin-stall-quiet-minutes",
+            "5",
+            "--darwin-stall-rebuild-min-interval-minutes",
+            "999999",
+            "--darwin-stall-quiet-start-utc",
+            "23:30",
+            "--darwin-stall-quiet-end-utc",
+            "23:30",
+        ]);
+        let params = watchdog::Params::from_config(&config);
+        assert_eq!(params.mode, Mode::Rebuild);
+        // 0 minutes clamps to 1; an interval clamps to a day.
+        assert_eq!(params.stall.as_secs(), 60);
+        assert_eq!(params.quiet_limit.as_secs(), 300);
+        assert_eq!(params.rebuild_min_interval.as_secs(), 24 * 3600);
+        assert_eq!(params.quiet, None);
+        // A quiet limit below the stall limit is raised to it.
+        let raised = watchdog::Params::from_config(&parse(&[
+            "--darwin-stall-minutes",
+            "30",
+            "--darwin-stall-quiet-minutes",
+            "5",
+        ]));
+        assert_eq!(raised.quiet_limit.as_secs(), 30 * 60);
+    }
+
+    #[test]
+    fn bad_stall_settings_are_refused() {
+        for args in [
+            ["--darwin-stall-watchdog-mode", "restart"],
+            ["--darwin-stall-quiet-start-utc", "25:00"],
+        ] {
+            let mut full = vec![
+                "darwin-relay",
+                "--kafka-brokers",
+                "k:1",
+                "--kafka-topic",
+                "t",
+                "--kafka-consumer-group",
+                "g",
+            ];
+            full.extend_from_slice(&args);
+            assert!(Config::try_parse_from(full).is_err(), "{args:?}");
+        }
     }
 
     #[test]
