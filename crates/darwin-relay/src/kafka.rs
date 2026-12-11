@@ -10,6 +10,7 @@
 //! batch in flight and of the batches still held; their rows are
 //! idempotent (Darwin timestamp guards in the writer).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,9 +19,11 @@ use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext, Rebalance, StreamConsumer};
 use rdkafka::message::Message;
 use rdkafka::{ClientConfig, ClientContext, Offset, Statistics, TopicPartitionList};
+use tokio::sync::Notify;
 
 use crate::config::Config;
 use crate::metrics;
+use crate::watchdog;
 
 /// One record, owned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +117,7 @@ impl RelayContext {
 
 impl ClientContext for RelayContext {
     fn stats(&self, statistics: Statistics) {
+        watchdog::record_stats(&statistics);
         let mut total_lag: Option<i64> = None;
         for topic in statistics.topics.values() {
             for (partition, stats) in &topic.partitions {
@@ -244,11 +248,56 @@ pub(crate) fn client_config(config: &Config) -> anyhow::Result<ClientConfig> {
     Ok(client)
 }
 
+/// Subscribes a new consumer to the topic.
+fn create_consumer(
+    client: &ClientConfig,
+    topic: &str,
+    auto_offset_reset: &str,
+    ready: &health_http::ConnectionState,
+) -> Result<StreamConsumer<RelayContext>, rdkafka::error::KafkaError> {
+    let consumer: StreamConsumer<RelayContext> = client.create_with_context(RelayContext {
+        ready: ready.clone(),
+        auto_offset_reset: auto_offset_reset.to_owned(),
+    })?;
+    consumer.subscribe(&[topic])?;
+    Ok(consumer)
+}
+
+/// Sleeps until `at`, or for ever when there is none.
+async fn sleep_until_opt(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 pub(crate) struct KafkaSource {
-    consumer: StreamConsumer<RelayContext>,
+    /// `None` only while a rebuild (stall watchdog) has no new consumer
+    /// yet; the next receive tries again.
+    consumer: Option<StreamConsumer<RelayContext>>,
     progress: health_http::Progress,
     /// Offsets of published batches, held until the writes are durable.
     durable: DurableOffsets,
+    /// What a rebuild needs to create the consumer again: the same
+    /// settings, so the same group and committed offsets.
+    client: ClientConfig,
+    topic: String,
+    auto_offset_reset: String,
+    ready: health_http::ConnectionState,
+    commit_delay: Duration,
+    /// Signalled by the stall watchdog to ask for a rebuild.
+    rebuild: Arc<Notify>,
+}
+
+/// The longest a rebuild waits for the old consumer to commit and close
+/// (a wedged one may never).
+const REBUILD_CLOSE_MAX: Duration = Duration::from_secs(30);
+
+/// What ended one wait in [`KafkaSource::recv_idle`].
+enum Wake {
+    Message(Result<rdkafka::message::OwnedMessage, rdkafka::error::KafkaError>),
+    FlushDue,
+    Rebuild,
 }
 
 /// How long the wait for a batch's first record backs off after a failed
@@ -292,23 +341,112 @@ impl KafkaSource {
         config: &Config,
         ready: health_http::ConnectionState,
         progress: health_http::Progress,
+        rebuild: Arc<Notify>,
     ) -> anyhow::Result<Self> {
-        let consumer: StreamConsumer<RelayContext> =
-            client_config(config)?.create_with_context(RelayContext {
-                ready,
-                auto_offset_reset: config.kafka_auto_offset_reset.clone(),
-            })?;
-        consumer.subscribe(&[&config.kafka_topic])?;
+        let client = client_config(config)?;
+        let consumer = create_consumer(
+            &client,
+            &config.kafka_topic,
+            &config.kafka_auto_offset_reset,
+            &ready,
+        )?;
+        let commit_delay = Duration::from_secs(config.kafka_commit_delay_secs);
         Ok(Self {
-            consumer,
+            consumer: Some(consumer),
             progress,
-            durable: DurableOffsets::new(Duration::from_secs(config.kafka_commit_delay_secs)),
+            durable: DurableOffsets::new(commit_delay),
+            client,
+            topic: config.kafka_topic.clone(),
+            auto_offset_reset: config.kafka_auto_offset_reset.clone(),
+            ready,
+            commit_delay,
+            rebuild,
         })
+    }
+
+    /// The consumer, creating it again first if a rebuild left none.
+    fn consumer(&mut self) -> Result<&StreamConsumer<RelayContext>, rdkafka::error::KafkaError> {
+        if self.consumer.is_none() {
+            self.consumer = Some(create_consumer(
+                &self.client,
+                &self.topic,
+                &self.auto_offset_reset,
+                &self.ready,
+            )?);
+        }
+        self.consumer
+            .as_ref()
+            .ok_or_else(|| rdkafka::error::KafkaError::ClientCreation("no consumer".to_owned()))
+    }
+
+    /// Destroys the consumer and creates a new one in the same group (the
+    /// stall watchdog's `rebuild`). Called between batches only, so no
+    /// batch is in flight.
+    ///
+    /// **Nothing is lost and nothing is committed twice.** The offsets
+    /// already durable are stored and committed through the old consumer
+    /// (synchronously, bounded), then it is closed; the held offsets that
+    /// are not yet durable are forgotten, and the new consumer, in the same
+    /// group with the same `auto.offset.reset`, resumes from the committed
+    /// offset: it re-reads those records (duplicates the writer's guards
+    /// absorb), never skips one. The held offsets are not carried over: an
+    /// older offset stored on the new consumer could move the commit back.
+    async fn rebuild_consumer(&mut self) {
+        let held = self.durable.len();
+        tracing::warn!(
+            held_batches = held,
+            "darwin-relay: rebuilding the Kafka consumer: committing the durable offsets,              closing the old consumer"
+        );
+        if self.consumer.is_some()
+            && let Err(err) = self.flush(tokio::time::Instant::now())
+        {
+            tracing::error!(error = ?err, "failed to store the durable Kafka offsets before the rebuild; their records are re-read");
+        }
+        self.durable = DurableOffsets::new(self.commit_delay);
+        health_http::set_connected(&self.ready, metrics::READY, false);
+        if let Some(old) = self.consumer.take() {
+            let close = tokio::task::spawn_blocking(move || {
+                match old.commit_consumer_state(rdkafka::consumer::CommitMode::Sync) {
+                    Ok(())
+                    | Err(rdkafka::error::KafkaError::ConsumerCommit(
+                        rdkafka::types::RDKafkaErrorCode::NoOffset,
+                    )) => {}
+                    Err(err) => {
+                        tracing::error!(error = ?err, "final Kafka offset commit before the rebuild failed; the records since the last commit are re-read");
+                    }
+                }
+                // Dropping closes the consumer: it leaves the group.
+                drop(old);
+            });
+            if tokio::time::timeout(REBUILD_CLOSE_MAX, close)
+                .await
+                .is_err()
+            {
+                tracing::error!(
+                    "the old Kafka consumer did not close in time; creating the new one anyway"
+                );
+                metrics::error("rebuild_close");
+            }
+        }
+        match self.consumer() {
+            Ok(_) => tracing::warn!(
+                group_resumes_from = "the committed offset",
+                "darwin-relay: Kafka consumer rebuilt; waiting for partitions to be assigned"
+            ),
+            Err(err) => {
+                tracing::error!(error = ?err, "darwin-relay: could not create the Kafka consumer; the next receive tries again");
+                metrics::error("kafka");
+            }
+        }
     }
 
     /// Stores and commits the held offsets durable at `now`.
     fn flush(&mut self, now: tokio::time::Instant) -> anyhow::Result<()> {
-        let flushed = self.durable.flush(&StoreOn(&self.consumer), now)?;
+        let consumer = self
+            .consumer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no Kafka consumer"))?;
+        let flushed = self.durable.flush(&StoreOn(consumer), now)?;
         for (topic, partition, offset) in flushed.revoked {
             tracing::warn!(
                 topic,
@@ -321,39 +459,44 @@ impl KafkaSource {
     }
 
     /// The first record of a batch, however long the topic is quiet,
-    /// committing held offsets as they become durable meanwhile.
+    /// committing held offsets as they become durable meanwhile, and
+    /// rebuilding the consumer when the stall watchdog asks.
     async fn recv_idle(
         &mut self,
     ) -> Result<rdkafka::message::OwnedMessage, rdkafka::error::KafkaError> {
         let mut backoff_until = None;
         loop {
             let wake_at = match (self.durable.next_due(), backoff_until) {
-                (None, _) => {
-                    return self
-                        .progress
-                        .idle(self.consumer.recv())
-                        .await
-                        .map(|m| m.detach());
-                }
-                (Some(due), None) => due,
-                (Some(due), Some(until)) => due.max(until),
+                (None, _) => None,
+                (Some(due), None) => Some(due),
+                (Some(due), Some(until)) => Some(due.max(until)),
             };
-            let received = tokio::select! {
+            let rebuild = Arc::clone(&self.rebuild);
+            let progress = self.progress.clone();
+            let consumer = self.consumer()?;
+            let wake = tokio::select! {
                 biased;
-                message = self.progress.idle(self.consumer.recv()) => Some(message.map(|m| m.detach())),
-                () = tokio::time::sleep_until(wake_at) => None,
+                () = rebuild.notified() => Wake::Rebuild,
+                message = progress.idle(consumer.recv()) => Wake::Message(message.map(|m| m.detach())),
+                () = sleep_until_opt(wake_at) => Wake::FlushDue,
             };
-            if let Some(message) = received {
-                return message;
-            }
-            backoff_until = match self.flush(tokio::time::Instant::now()) {
-                Ok(()) => None,
-                Err(err) => {
-                    tracing::error!(error = ?err, "failed to store or commit durable Kafka offsets; retrying");
-                    metrics::error("commit");
-                    Some(tokio::time::Instant::now() + FLUSH_RETRY_BACKOFF)
+            match wake {
+                Wake::Message(message) => return message,
+                Wake::Rebuild => {
+                    self.rebuild_consumer().await;
+                    backoff_until = None;
                 }
-            };
+                Wake::FlushDue => {
+                    backoff_until = match self.flush(tokio::time::Instant::now()) {
+                        Ok(()) => None,
+                        Err(err) => {
+                            tracing::error!(error = ?err, "failed to store or commit durable Kafka offsets; retrying");
+                            metrics::error("commit");
+                            Some(tokio::time::Instant::now() + FLUSH_RETRY_BACKOFF)
+                        }
+                    };
+                }
+            }
         }
     }
 
@@ -369,10 +512,10 @@ impl KafkaSource {
         if let Err(err) = self.flush(tokio::time::Instant::now()) {
             tracing::error!(error = ?err, "failed to store the durable Kafka offsets at shutdown; their records are re-read");
         }
-        match self
-            .consumer
-            .commit_consumer_state(rdkafka::consumer::CommitMode::Sync)
-        {
+        let Some(consumer) = &self.consumer else {
+            return;
+        };
+        match consumer.commit_consumer_state(rdkafka::consumer::CommitMode::Sync) {
             Ok(())
             | Err(rdkafka::error::KafkaError::ConsumerCommit(
                 rdkafka::types::RDKafkaErrorCode::NoOffset,
@@ -391,15 +534,20 @@ impl RecordSource for KafkaSource {
             // Waiting for the first record of a batch is idle time, not a
             // stall: a quiet topic must not get the relay restarted.
             None => Some(self.recv_idle().await),
-            Some(timeout) => tokio::time::timeout(timeout, self.consumer.recv())
-                .await
-                .ok()
-                .map(|message| message.map(|m| m.detach())),
+            Some(timeout) => {
+                let consumer = self.consumer()?;
+                tokio::time::timeout(timeout, consumer.recv())
+                    .await
+                    .ok()
+                    .map(|message| message.map(|m| m.detach()))
+            }
         };
         let Some(message) = received else {
             return Ok(None);
         };
         let message = message?;
+        // Any record, a heartbeat too, is the feed being alive.
+        watchdog::note_record();
         Ok(Some(Record {
             topic: message.topic().to_owned(),
             partition: message.partition(),

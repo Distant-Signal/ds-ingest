@@ -8,6 +8,9 @@
 //! ingest-writer applies to the `darwin_*` tables ([`relay`]). Off by
 //! default in the chart.
 //!
+//! A stall watchdog ([`watchdog`], off by default) logs and counts a feed
+//! that goes completely silent and can rebuild the Kafka consumer.
+//!
 //! Health: `/healthz` is "Kafka partitions assigned" (movement-relay's
 //! rule); `/livez` is loop progress, idle while the topic is quiet and
 //! while the producer waits out a Redis outage.
@@ -22,8 +25,10 @@ mod metrics;
 mod pushport;
 mod relay;
 mod sampling;
+mod watchdog;
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -94,7 +99,11 @@ async fn run() -> anyhow::Result<()> {
         producer_id: ingest_stream::snapshot::producer_id("darwin-relay"),
         progress: progress.clone(),
     };
-    let mut source = kafka::KafkaSource::connect(&config, ready, progress.clone())?;
+    let rebuild = Arc::new(tokio::sync::Notify::new());
+    let mut source =
+        kafka::KafkaSource::connect(&config, ready, progress.clone(), Arc::clone(&rebuild))?;
+    // Off by default (DARWIN_STALL_WATCHDOG_MODE); never fails /livez.
+    let _watchdog = watchdog::spawn(watchdog::Params::from_config(&config), rebuild);
     let limits = relay::Limits {
         max_age: Duration::from_secs(config.batch_max_secs.max(1)),
         max_records: config.batch_max_records.max(1),
