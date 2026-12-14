@@ -147,9 +147,37 @@ pub(crate) fn offset_resets(reason: &'static str, topic: Option<&str>, partition
 /// what was already relayed and must not move the gauge back.
 static NEWEST: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
 
-/// Sets [`LAST_MESSAGE`] for `topic` to `ts`, unless the gauge is already
-/// at a later time. Returns the time the gauge now shows.
+/// How far past the clock a message time may be and still count: the
+/// writer's own limit (ds-core `ds_store::darwin::FUTURE_SKEW`).
+const FUTURE_SKEW: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
+
+/// `darwin_relay_future_timestamps_total{topic}`: message times more than
+/// [`FUTURE_SKEW`] ahead of the clock, which the last-message gauge ignores.
+pub(crate) const FUTURE_TIMESTAMPS: &str = "darwin_relay_future_timestamps_total";
+
+/// Sets [`LAST_MESSAGE`] for `topic` to `ts` (see [`last_message_at`]).
 pub(crate) fn last_message(topic: &str, ts: DateTime<Utc>) -> DateTime<Utc> {
+    last_message_at(topic, ts, Utc::now())
+}
+
+/// Sets [`LAST_MESSAGE`] for `topic` to `ts`, unless the gauge is already
+/// at a later time, or `ts` is more than [`FUTURE_SKEW`] after `now`: a
+/// message stamped in the future would otherwise ratchet the gauge ahead
+/// and hide a real stall (the writer clamps the same way for the freshness
+/// marker). Such a time is counted and ignored. Returns the time the gauge
+/// now shows (`ts` itself when nothing has been set yet and it is ignored).
+pub(crate) fn last_message_at(topic: &str, ts: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    if ts > now + FUTURE_SKEW {
+        metrics::counter!(metric_name(FUTURE_TIMESTAMPS), "topic" => topic.to_owned()).increment(1);
+        let shown = NEWEST
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|map| map.get(topic).copied());
+        return shown
+            .and_then(DateTime::from_timestamp_millis)
+            .unwrap_or(now);
+    }
     let ms = ts.timestamp_millis();
     let shown = {
         let mut guard = NEWEST.lock().unwrap_or_else(PoisonError::into_inner);
@@ -291,11 +319,47 @@ mod tests {
         }
     }
 
+    /// A message stamped in the future neither ratchets the gauge ahead nor
+    /// stops the next normal message from updating it.
+    #[test]
+    fn a_future_message_time_does_not_run_the_gauge_ahead() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let at = |s: i64| now + chrono::TimeDelta::seconds(s);
+        let rendered = render(|| {
+            assert_eq!(last_message_at("fut", at(-60), now), at(-60));
+            // A day ahead: ignored, the gauge keeps what it had.
+            assert_eq!(last_message_at("fut", at(86_400), now), at(-60));
+            // Just inside the writer's skew counts.
+            assert_eq!(last_message_at("fut", at(119), now), at(119));
+        });
+        let name = "distant_signal_darwin_relay_last_message_timestamp_seconds";
+        assert!(
+            rendered.contains(&format!("{name}{{topic=\"fut\"}} 1800000119")),
+            "{rendered}"
+        );
+        assert!(
+            rendered
+                .contains("distant_signal_darwin_relay_future_timestamps_total{topic=\"fut\"} 1"),
+            "{rendered}"
+        );
+        // After the ignored one, a normal later message still updates.
+        let rendered = render(|| {
+            assert_eq!(last_message_at("fut2", at(-60), now), at(-60));
+            let _ = last_message_at("fut2", at(86_400), now);
+            assert_eq!(last_message_at("fut2", at(-10), now), at(-10));
+        });
+        assert!(
+            rendered.contains(&format!("{name}{{topic=\"fut2\"}} 1799999990")),
+            "{rendered}"
+        );
+    }
+
     /// A replayed (older) batch does not move a topic's last-message gauge
     /// back, and one topic's time never touches another's.
     #[test]
     fn the_last_message_time_only_moves_forward_per_topic() {
-        let at = |s: i64| DateTime::from_timestamp(1_800_000_000 + s, 0).unwrap();
+        let base = DateTime::from_timestamp(Utc::now().timestamp() - 3600, 0).unwrap();
+        let at = |s: i64| base + chrono::TimeDelta::seconds(s);
         let rendered = render(|| {
             assert_eq!(last_message("lm-a", at(100)), at(100));
             assert_eq!(
@@ -308,11 +372,11 @@ mod tests {
         });
         let name = "distant_signal_darwin_relay_last_message_timestamp_seconds";
         assert!(
-            rendered.contains(&format!("{name}{{topic=\"lm-a\"}} 1800000200")),
+            rendered.contains(&format!("{name}{{topic=\"lm-a\"}} {}", at(200).timestamp())),
             "{rendered}"
         );
         assert!(
-            rendered.contains(&format!("{name}{{topic=\"lm-b\"}} 1800000010")),
+            rendered.contains(&format!("{name}{{topic=\"lm-b\"}} {}", at(10).timestamp())),
             "{rendered}"
         );
     }

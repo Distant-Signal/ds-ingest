@@ -662,7 +662,8 @@ mod tests {
             "distant_signal_darwin_relay_records_total{outcome=\"xml\",topic=\"odd\"} 1",
             "distant_signal_darwin_relay_records_total{outcome=\"malformed\",topic=\"odd\"} 3",
             "distant_signal_darwin_relay_records_total{outcome=\"document\",topic=\"odd\"} 1",
-            "distant_signal_darwin_relay_last_message_timestamp_seconds{topic=\"odd\"} ",
+            // The fixture is stamped 2099: ignored by the last-message gauge.
+            "distant_signal_darwin_relay_future_timestamps_total{topic=\"odd\"} 1",
         ] {
             assert!(
                 rendered.contains(series),

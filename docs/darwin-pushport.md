@@ -222,7 +222,7 @@ none is written in the code beyond what the Secret says.
 |---|---|---|
 | `KAFKA_TOPIC` | (required, the Secret's `kafka-topic`) | the topic read when `DARWIN_TOPICS` is unset or empty |
 | `DARWIN_TOPICS` | unset | comma-separated topics to read; when it names any it **replaces** `KAFKA_TOPIC`. Names are trimmed, repeats dropped; letters, digits, `.`, `_`, `-` only (a `^` prefix would be a regex subscription and is refused), at most 8 |
-| `KAFKA_AUTO_OFFSET_RESET` | `latest` | unchanged; applies to every topic with no committed offset for the group |
+| `KAFKA_AUTO_OFFSET_RESET` | `latest` in the relay, **`earliest` in the chart** | unchanged; one value for every topic with no committed offset for the group (see below: a new topic replays its retention under `earliest`) |
 
 Modes, all with the same Secret, group and credentials:
 
@@ -278,17 +278,32 @@ has neither an update (`uR`, `sR`) nor a `ts` is `malformed` now, not a
 heartbeat (it was counted as one before). The first thing to look at after
 enabling a topic is therefore `records_total{topic}` by `outcome`.
 
-**Offsets for a topic the group has never read.** `auto.offset.reset`
-decides, as for a new group: `latest` by default, so a newly added topic
-starts at its newest record and its backlog is not replayed (replaying
-retention into the writer is what `latest` avoids). Each such partition counts
-`offset_resets_total{reason="no_committed_offset",topic}` once and logs an
-ERROR; expect that one increase when a topic is first added, it is not a
-fault. The setting is one value for the consumer (librdkafka has no
-per-topic reset in one consumer), so to start the new topic from `earliest`
-the whole relay would have to restart with `KAFKA_AUTO_OFFSET_RESET=earliest`
-and the old topic's committed offset would still win for it. Not
-recommended.
+**Offsets for a topic the group has never read: expect a replay.**
+`auto.offset.reset` is one value for the whole consumer, and librdkafka
+applies it to any assigned partition with no committed offset for the group,
+which a newly added topic is. The relay's own default is `latest`, but the
+**chart's default is `autoOffsetReset: earliest`** (ds-deploy `values.yaml`),
+so in production adding the new topic reads **its whole retention** through
+its single partition, in one burst, unless the deployment sets `latest`.
+This PR does not change that default. The owner accepts the replay: the
+relay has handled 80k to 108k message bursts before, and every write is
+guarded by its Darwin `ts`, so a replayed message changes nothing it should
+not. What to expect when the topic is first added:
+
+- `consumer_lag{topic="<new>"}` jumps, then drains; `DistantSignalDarwinConsumerLagHigh`
+  fires until it has caught up.
+- `offset_resets_total{reason="no_committed_offset",topic="<new>"}` rises by
+  one per partition, and the OffsetReset alert fires once. Not a fault.
+- `DistantSignalDarwinPushPortStale` and `DistantSignalIngestSourceStale{source="darwin-pushport"}`
+  clear as the relay catches up (the marker only moves forward).
+- Rows end up at the newest Darwin state per key; older replayed messages
+  write nothing. The sequence metrics see regressions and, depending on
+  where it starts, a jump.
+
+Setting the global value to `latest` would avoid the replay, but would also
+**silently skip messages if the old topic ever lost its committed offset**
+(the same setting applies to it), which is why it is not recommended here.
+There is no per-topic setting in one consumer.
 
 **Rollout** (the deploy values are the ds-deploy follow-up below):
 
