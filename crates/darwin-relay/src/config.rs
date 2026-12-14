@@ -29,6 +29,15 @@ pub(crate) struct Config {
     /// both. See [`Config::topics`] and docs/darwin-pushport.md.
     #[arg(long, env, value_delimiter = ',')]
     pub darwin_topics: Vec<String>,
+    /// The payload format each topic is expected to carry, comma-separated
+    /// `topic=format` pairs (`DARWIN_TOPIC_FORMATS`): `auto` (the default
+    /// for a topic with no entry: JSON or XML, decided from the first
+    /// bytes), `json` (the JSON rendering; XML is skipped) or `jms-json-xml`
+    /// (a JMS JSON envelope holding base64 Push Port XML; JSON is refused).
+    /// Whatever the setting, a record that does not decode is counted and
+    /// skipped, never fatal.
+    #[arg(long, env, value_delimiter = ',')]
+    pub darwin_topic_formats: Vec<String>,
     /// The RDM-issued consumer group (secret key `consumer-group`).
     #[arg(long, env)]
     pub kafka_consumer_group: String,
@@ -164,6 +173,39 @@ fn valid_topic(name: &str) -> bool {
 }
 
 impl Config {
+    /// The expected format of each topic read: the `DARWIN_TOPIC_FORMATS`
+    /// entries, `auto` for the rest. An entry for a topic that is not read,
+    /// an unknown format or a repeated topic is refused (a typo that would
+    /// otherwise silently leave a topic on `auto`).
+    pub(crate) fn formats(&self) -> anyhow::Result<crate::relay::Formats> {
+        let topics = self.topics()?;
+        let mut formats = crate::relay::Formats::default();
+        for entry in self.darwin_topic_formats.iter().map(|e| e.trim()) {
+            if entry.is_empty() {
+                continue;
+            }
+            let (topic, format) = entry.split_once('=').ok_or_else(|| {
+                anyhow::anyhow!("DARWIN_TOPIC_FORMATS entry {entry:?} is not topic=format")
+            })?;
+            let (topic, format) = (topic.trim(), format.trim());
+            anyhow::ensure!(
+                topics.iter().any(|t| t == topic),
+                "DARWIN_TOPIC_FORMATS names {topic:?}, which is not a topic read ({topics:?})"
+            );
+            let format = <crate::pushport::Format as clap::ValueEnum>::from_str(format, true)
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "DARWIN_TOPIC_FORMATS format {format:?} for {topic:?} is not auto, json or jms-json-xml"
+                    )
+                })?;
+            anyhow::ensure!(
+                formats.set(topic, format).is_none(),
+                "DARWIN_TOPIC_FORMATS names {topic:?} twice"
+            );
+        }
+        Ok(formats)
+    }
+
     /// The topics to subscribe to: `DARWIN_TOPICS` (trimmed, empty items
     /// dropped, repeats removed, order kept) when it names any, else
     /// `KAFKA_TOPIC` as given. Refuses an illegal name (a typo that would
@@ -278,6 +320,38 @@ mod tests {
             .find(|a| a.get_id() == "darwin_topics")
             .and_then(|a| a.get_env().map(|e| e.to_string_lossy().into_owned()));
         assert_eq!(arg.as_deref(), Some("DARWIN_TOPICS"));
+    }
+
+    #[test]
+    fn topic_formats_default_to_auto_and_parse_per_topic() {
+        use crate::pushport::Format;
+        let config = parse(&[]);
+        assert_eq!(config.formats().unwrap().get("example-topic"), Format::Auto);
+        let config = parse(&[
+            "--darwin-topics",
+            "old-topic,new-topic",
+            "--darwin-topic-formats",
+            "old-topic=json, new-topic=jms-json-xml",
+        ]);
+        let formats = config.formats().unwrap();
+        assert_eq!(formats.get("old-topic"), Format::Json);
+        assert_eq!(formats.get("new-topic"), Format::JmsJsonXml);
+        assert_eq!(formats.get("elsewhere"), Format::Auto);
+    }
+
+    #[test]
+    fn bad_topic_formats_are_refused() {
+        for bad in [
+            "example-topic",
+            "example-topic=yaml",
+            "other-topic=json",
+            "example-topic=json,example-topic=auto",
+        ] {
+            assert!(
+                parse(&["--darwin-topic-formats", bad]).formats().is_err(),
+                "{bad:?} was accepted"
+            );
+        }
     }
 
     #[test]

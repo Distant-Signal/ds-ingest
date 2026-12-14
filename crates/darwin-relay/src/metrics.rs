@@ -47,6 +47,22 @@ pub(crate) const LAST_MESSAGE: &str = "darwin_relay_last_message_timestamp_secon
 /// `darwin_relay_consumer_lag{topic,partition}`: messages behind the partition's
 /// high watermark, from librdkafka's statistics every 30 s.
 pub(crate) const CONSUMER_LAG: &str = "darwin_relay_consumer_lag";
+/// `darwin_relay_last_sequence{topic}`: the newest `PushPortSequence` read.
+pub(crate) const LAST_SEQUENCE: &str = "darwin_relay_last_sequence";
+/// `darwin_relay_sequence_gaps_total{topic}`: times the sequence jumped
+/// forward by more than one (messages missed between two reads).
+pub(crate) const SEQUENCE_GAPS: &str = "darwin_relay_sequence_gaps_total";
+/// `darwin_relay_sequence_missed_total{topic}`: how many messages those
+/// jumps skipped, in all.
+pub(crate) const SEQUENCE_MISSED: &str = "darwin_relay_sequence_missed_total";
+/// `darwin_relay_sequence_regressions_total{topic}`: times the sequence did
+/// not advance (a replay after a restart or a burst, or a reset at the
+/// source).
+pub(crate) const SEQUENCE_REGRESSIONS: &str = "darwin_relay_sequence_regressions_total";
+/// `darwin_relay_xml_elements_skipped_total{topic,element}`: Push Port XML
+/// elements read past without keeping them, by name (`alarm`,
+/// `trainAlert`, ..., `other`).
+pub(crate) const XML_SKIPPED: &str = "darwin_relay_xml_elements_skipped_total";
 /// `darwin_relay_errors_total{operation}`.
 pub(crate) const ERRORS: &str = "darwin_relay_errors_total";
 /// `darwin_relay_offset_resets_total{reason,topic}`: partitions whose read
@@ -115,6 +131,69 @@ pub(crate) fn record(outcome: &'static str, topic: &str) {
 
 pub(crate) fn rows(kind: &'static str, n: usize) {
     metrics::counter!(metric_name(ROWS), "kind" => kind).increment(n as u64);
+}
+
+/// What reading `sequence` after the previous one means.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SequenceStep {
+    /// The first seen, or the next one.
+    InOrder,
+    /// Jumped forward: this many messages were missed.
+    Gap(u64),
+    /// Did not advance.
+    Regression,
+}
+
+/// Per-topic sequence state: the last sequence read.
+#[derive(Default)]
+pub(crate) struct SequenceTracker {
+    last: HashMap<String, u64>,
+}
+
+impl SequenceTracker {
+    /// Records `sequence` for `topic`. The state always follows the newest
+    /// read, so after a replay or a reset the count resumes from there.
+    pub(crate) fn observe(&mut self, topic: &str, sequence: u64) -> SequenceStep {
+        match self.last.insert(topic.to_owned(), sequence) {
+            None => SequenceStep::InOrder,
+            Some(last) if sequence == last.saturating_add(1) => SequenceStep::InOrder,
+            Some(last) if sequence > last => SequenceStep::Gap(sequence - last - 1),
+            Some(_) => SequenceStep::Regression,
+        }
+    }
+}
+
+static SEQUENCES: Mutex<Option<SequenceTracker>> = Mutex::new(None);
+
+/// Counts `sequence` for `topic` (see [`SequenceTracker`]) in the metrics.
+pub(crate) fn sequence(topic: &str, sequence: u64) {
+    let step = SEQUENCES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(SequenceTracker::default)
+        .observe(topic, sequence);
+    metrics::gauge!(metric_name(LAST_SEQUENCE), "topic" => topic.to_owned()).set(sequence as f64);
+    match step {
+        SequenceStep::InOrder => {}
+        SequenceStep::Gap(missed) => {
+            metrics::counter!(metric_name(SEQUENCE_GAPS), "topic" => topic.to_owned()).increment(1);
+            metrics::counter!(metric_name(SEQUENCE_MISSED), "topic" => topic.to_owned())
+                .increment(missed);
+        }
+        SequenceStep::Regression => {
+            metrics::counter!(metric_name(SEQUENCE_REGRESSIONS), "topic" => topic.to_owned())
+                .increment(1);
+        }
+    }
+}
+
+pub(crate) fn xml_skipped(topic: &str, element: &'static str, n: u64) {
+    metrics::counter!(
+        metric_name(XML_SKIPPED),
+        "topic" => topic.to_owned(),
+        "element" => element
+    )
+    .increment(n);
 }
 
 pub(crate) fn status_element() {
@@ -199,6 +278,9 @@ pub(crate) fn register(topics: &[String]) {
         metrics::counter!(metric_name(STALL_UNRECOVERED), "action" => "rebuild", "topic" => topic.clone())
             .increment(0);
         set_stalled(topic, false);
+        for name in [SEQUENCE_GAPS, SEQUENCE_MISSED, SEQUENCE_REGRESSIONS] {
+            metrics::counter!(metric_name(name), "topic" => topic.clone()).increment(0);
+        }
     }
 }
 
@@ -288,6 +370,41 @@ mod tests {
                     "{series} missing from {rendered}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sequence_steps_are_told_apart() {
+        let mut t = SequenceTracker::default();
+        assert_eq!(t.observe("a", 100), SequenceStep::InOrder, "the first");
+        assert_eq!(t.observe("a", 101), SequenceStep::InOrder);
+        assert_eq!(t.observe("a", 105), SequenceStep::Gap(3));
+        assert_eq!(t.observe("a", 106), SequenceStep::InOrder);
+        // A replay goes back, then counts on from there without gaps.
+        assert_eq!(t.observe("a", 90), SequenceStep::Regression);
+        assert_eq!(t.observe("a", 91), SequenceStep::InOrder);
+        assert_eq!(t.observe("a", 91), SequenceStep::Regression);
+        // Another topic has its own sequence.
+        assert_eq!(t.observe("b", 5), SequenceStep::InOrder);
+    }
+
+    #[test]
+    fn sequence_metrics_are_per_topic() {
+        let rendered = render(|| {
+            sequence("sq-a", 10);
+            sequence("sq-a", 14);
+            sequence("sq-b", 3);
+        });
+        for series in [
+            "distant_signal_darwin_relay_last_sequence{topic=\"sq-a\"} 14",
+            "distant_signal_darwin_relay_sequence_gaps_total{topic=\"sq-a\"} 1",
+            "distant_signal_darwin_relay_sequence_missed_total{topic=\"sq-a\"} 3",
+            "distant_signal_darwin_relay_last_sequence{topic=\"sq-b\"} 3",
+        ] {
+            assert!(
+                rendered.contains(series),
+                "{series} missing from {rendered}"
+            );
         }
     }
 

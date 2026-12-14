@@ -222,6 +222,7 @@ none is written in the code beyond what the Secret says.
 |---|---|---|
 | `KAFKA_TOPIC` | (required, the Secret's `kafka-topic`) | the topic read when `DARWIN_TOPICS` is unset or empty |
 | `DARWIN_TOPICS` | unset | comma-separated topics to read; when it names any it **replaces** `KAFKA_TOPIC`. Names are trimmed, repeats dropped; letters, digits, `.`, `_`, `-` only (a `^` prefix would be a regex subscription and is refused), at most 8 |
+| `DARWIN_TOPIC_FORMATS` | unset (`auto` for every topic) | comma-separated `topic=format`: `auto` (JSON or XML, from the first bytes), `json` (the JSON rendering; XML is skipped and counted `xml`) or `jms-json-xml` (the JMS envelope with base64 XML; a JSON document is refused). A topic not read, an unknown format or a repeat is refused at start |
 | `KAFKA_AUTO_OFFSET_RESET` | `latest` | unchanged; applies to every topic with no committed offset for the group |
 
 Modes, all with the same Secret, group and credentials:
@@ -264,19 +265,80 @@ Tests: `relay::tests::a_message_on_both_topics_merges_to_one_copy`,
 (`crates/ingest-writer/tests/darwin_handler.rs`: duplicate and out-of-order
 entries from two topics, rows and marker never move back).
 
-**Format safety.** A topic's payload format is only known once it is read.
-A record that does not decode as a JSON Push Port document is never fatal:
-an XML document counts `records_total{outcome="xml"}`, anything else (not
-JSON, not a Push Port root, an unknown envelope, a bad gzip) counts
-`outcome="malformed"`, each per `topic`. It is skipped, its offset is
-committed, and a WARN is logged at most once a minute per topic and outcome
-with the topic, partition, offset, how many were swallowed since the last
-line and a 48-byte prefix of the record (printable ASCII, everything else a
-`.`). An XML parser is not part of this relay: a topic that carries XML
-shows as `xml` records, no `document`, and its data does not flow. JSON that
-has neither an update (`uR`, `sR`) nor a `ts` is `malformed` now, not a
-heartbeat (it was counted as one before). The first thing to look at after
-enabling a topic is therefore `records_total{topic}` by `outcome`.
+**The two payload formats.** Observed from a real message of each topic
+(2026-12-14):
+
+| | `...-IIII2_0-JSON` (current) | `...-IIII2_0` (new) |
+|---|---|---|
+| Kafka value | JMS-style envelope: `{"destination":..,"messageID":..,"properties":..,"bytes":"..."}` | the same envelope wrapped: `{"type":"json","data":{ ...envelope... }}` |
+| `bytes` | the `Pport` document as **JSON text** (may be gzipped/base64) | **base64** of the Push Port v18 **XML** document (optionally gzipped) |
+| Document | JSON rendering (attributes and children as keys) | XML, `xmlns` v18 plus Schedules, Forecasts (`fc:`), ... namespaces |
+| Message time | `Pport.ts` | `Pport@ts` (same instant as the envelope's `timestamp`, which is epoch ms) |
+| Sequence | `properties.PushPortSequence.string` | `data.properties.PushPortSequence.string` |
+| Kafka key | the envelope's `messageID` | the envelope's `messageID` (also inside `data`, which is what is read) |
+
+Both decode to the same rows (`crates/darwin-relay/src/pushport.rs`,
+`pushport_xml.rs`), proved by a test that feeds the same logical update
+through both. The decoder is chosen per topic by `DARWIN_TOPIC_FORMATS`
+(default `auto`: decided from the value, so an unconfigured topic works
+whichever it is). The message time of a row is the document's own `ts`,
+as on the JSON path (it is what every stored row is guarded by, so both
+topics order the same); the envelope's `timestamp` is used only when the
+root has no valid `ts`.
+
+**XML coverage** (namespaces matched by URI and local name, never by the
+sender's prefix; any `.../rtti/PushPort/v<N>`, `Schedules/v<N>`,
+`Forecasts/v<N>` is read, so a version bump is not a silent break; a root
+that is not a `Pport` in the core namespace is not a Push Port document):
+
+| Element | Handling |
+|---|---|
+| `Pport@ts` | message time |
+| `uR`, `sR` | read (update, snapshot); a root with neither is a heartbeat |
+| `schedule` (`rid uid ssd toc trainId rsid isPassengerSvc deleted`) | service with schedule fields |
+| `OR OPOR IP OPIP PP DT OPDT` (`tpl wta wtd wtp pta ptd can plat`) | schedule calls (TIPLOC upper-cased) |
+| `cancelReason` | service cancel reason |
+| `TS` (`rid uid ssd`) | service without schedule fields |
+| `Location` (`tpl wta wtd wtp pta ptd`) | status call |
+| `arr`, `dep`, `pass` (`et at delayed`) | forecast and actual |
+| `plat` (text, `conf platsup cisPlatsup platsrc`) | platform |
+| `suppr` | location suppressed |
+| `association` (`tiploc category isCancelled isDeleted`, `main`, `assoc`) | NP, JJ, VV, LK only; both sides needed |
+| `deactivated` (`rid`) | deactivation |
+| `wet`, `atClass`, `src`, `length`, `falseDest`, `LateReason` | read past: the shared row model (ds-core) has no field for them |
+| `alarm`, `trainAlert`, `trainOrder`, `tsTimeOnly`, `formationLoading`, `scheduleFormations`, `OW`, `trackingID`, `FailureResp`, `serviceLoading` | skipped, counted `xml_elements_skipped_total{element}` by name |
+| any other child of the update, or of a `TS`, `Location`, `schedule` or `association` | skipped, counted as `element="other"` (the name is not a label: it is the sender's) |
+| element in a non-Push-Port namespace | skipped as `other`, even if it is named `Location` |
+
+Limits: the decoded document is capped at 8 MiB (the base64 text is refused
+before it is decoded), nesting at 32, a `DOCTYPE` is refused, and the reader
+is streaming (the rows being built plus a small stack are all that is held).
+`LateReason` sampling (`DARWIN_LATE_REASON_SAMPLING`) reads the JSON
+rendering only.
+
+**Sequence gaps.** The envelope's `PushPortSequence` counts up by one per
+message at the source. Per topic, in the order read:
+`last_sequence{topic}` (gauge), `sequence_gaps_total{topic}` (a forward
+jump), `sequence_missed_total{topic}` (messages those jumps skipped) and
+`sequence_regressions_total{topic}` (did not advance: a replay or a reset
+at the source; the count then resumes from the new value). A gap never
+blocks anything: it is only visible. The first message after a start is not
+judged. The sequence is read even from a record whose payload does not
+decode, so an undecodable record is not counted as missing.
+
+**Format safety.** A record that does not decode is never fatal: not JSON,
+not XML, not a Push Port root, an unknown envelope, bad base64 or gzip, a
+truncated or over-deep document, the wrong format for a topic configured
+for one, or over the size cap. It counts `records_total{outcome="malformed",topic}`
+(`outcome="xml"` is XML on a topic configured `json`), is skipped, has its
+offset committed, and logs a WARN at most once a minute per topic and
+outcome with the topic, partition, offset, how many were swallowed since the
+last line, the error and a 48-byte prefix of the record (printable ASCII,
+everything else a `.`). JSON that has neither an update (`uR`, `sR`) nor a
+`ts` is `malformed` now, not a heartbeat (it was counted as one before).
+The first thing to look at after enabling a topic is `records_total{topic}`
+by `outcome`: a topic whose data flows shows `document`, and no growth in
+`malformed`.
 
 **Offsets for a topic the group has never read.** `auto.offset.reset`
 decides, as for a new group: `latest` by default, so a newly added topic
@@ -298,6 +360,8 @@ recommended.
    `last_message_timestamp_seconds{topic}` (age =
    `time() - max by (topic) (...)`), `consumer_lag{topic}`, and that
    `outcome` is `document` on the new topic and `xml`/`malformed` stay 0.
+   Set `DARWIN_TOPIC_FORMATS` once a topic's format is confirmed (the old
+   topic `json`, the new `jms-json-xml`); until then `auto` reads either.
 3. When the old topic is known to be dead, either leave it (it costs nothing)
    or set `DARWIN_TOPICS` to the new topic alone.
 

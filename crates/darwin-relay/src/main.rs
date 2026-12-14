@@ -24,6 +24,7 @@ mod config;
 mod kafka;
 mod metrics;
 mod pushport;
+mod pushport_xml;
 mod relay;
 mod sampling;
 mod watchdog;
@@ -59,6 +60,7 @@ async fn run() -> anyhow::Result<()> {
     }
     // The topics to read: `DARWIN_TOPICS`, else the one `KAFKA_TOPIC`.
     let topics = config.topics()?;
+    let formats = config.formats()?;
     if config.metrics.metrics_enabled {
         ds_runtime::metrics::install(config.metrics_port)?;
         metrics::register(&topics);
@@ -119,6 +121,7 @@ async fn run() -> anyhow::Result<()> {
         stream,
         maxlen,
         topics = ?topics,
+        formats = ?formats,
         auto_offset_reset = %config.kafka_auto_offset_reset,
         batch_max_secs = config.batch_max_secs,
         "darwin-relay started"
@@ -129,7 +132,7 @@ async fn run() -> anyhow::Result<()> {
     let result = loop {
         tokio::select! {
             () = &mut shutdown => break Ok(()),
-            cycle = relay::run_cycle(&mut source, &mut sink, limits) => match cycle {
+            cycle = relay::run_cycle(&mut source, &mut sink, limits, &formats) => match cycle {
                 Ok(relay::Cycle::Committed { records, rows }) => {
                     tracing::debug!(records, rows, "relayed a batch");
                     heartbeat::record(records as u64);
