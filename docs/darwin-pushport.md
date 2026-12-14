@@ -195,11 +195,15 @@ a warning); never in production.
 stored rows until the aggregator prunes them, then falls back to the
 boards. `ingestWriter.streams.darwin` and the ACL user may stay on.
 
-**First start** reads from the newest message (`autoOffsetReset: latest`):
-trains already running fill in as Darwin re-sends their state, schedules
-for later trains as Darwin publishes them. The Push Port's snapshot
-product (a full state, for a resync after a long outage) is not built;
-it is the later option for a gap longer than Kafka's retention.
+**First start** of a new consumer group reads from where `auto.offset.reset`
+says. The relay's own default is `latest` (trains already running fill in as
+Darwin re-sends their state, schedules for later trains as Darwin publishes
+them), but the chart's default is `autoOffsetReset: earliest`, which replays
+the topic's retention through the one partition; a topic added later
+(`DARWIN_TOPICS`) is a first start for that topic only and replays the same
+way under `earliest` (see "Reading more than one topic"). The Push Port's
+snapshot product (a full state, for a resync after a long outage) is not
+built; it is the later option for a gap longer than Kafka's retention.
 
 **Offset resets** are counted in
 `distant_signal_darwin_relay_offset_resets_total{reason}`: `no_committed_offset`
@@ -321,13 +325,16 @@ the decoded payload) is ignored. A text message (`messageType` `text`) has
 `bytes` null and its payload in `text`: that is read in `bytes`' place, and
 whether it is XML, JSON text or base64 is decided from its content, as for
 `bytes`. A `bytes` that is neither a string nor null is an error. JSON and
-XML read an XML Schema boolean the same way (`true` or `1`, any case), so
+XML read an XML Schema boolean the same way (`true` or `1`, any case; that
+includes `suppr`'s text), so
 copies at equal times cannot disagree on a flag. In XML text, the five
 predefined entities and character references are resolved (`1&amp;2` is
 `1&2`, `1&#65;` is `1A`); any other entity is an error.
-`pport_version_info{topic,version}` shows the `Pport` version of XML
-documents read (digits and dots only, at most 8 characters, from the
-sender); the JSON path does not report it.
+`pport_version_info{topic,version} 1` shows the `Pport` version of the
+newest XML document read on the topic; the label is `<n>.<n>` (one or two
+digits each) or `other`, since it comes from the sender, and when the
+version changes the previous series is set to 0. **Only XML documents report
+it**: the JSON path does not.
 
 **Sequence gaps.** The envelope's `PushPortSequence` counts up by one per
 message at the source. Per topic, in the order read:
@@ -360,7 +367,7 @@ which a newly added topic is. The relay's own default is `latest`, but the
 **chart's default is `autoOffsetReset: earliest`** (ds-deploy `values.yaml`),
 so in production adding the new topic reads **its whole retention** through
 its single partition, in one burst, unless the deployment sets `latest`.
-This PR does not change that default. The owner accepts the replay: the
+The default is not changed by multi-topic support. The owner accepts the replay: the
 relay has handled 80k to 108k message bursts before, and every write is
 guarded by its Darwin `ts`, so a replayed message changes nothing it should
 not. What to expect when the topic is first added:

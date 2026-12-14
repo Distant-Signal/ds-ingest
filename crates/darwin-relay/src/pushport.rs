@@ -341,12 +341,19 @@ pub(crate) fn many(value: Option<&Value>) -> impl Iterator<Item = &Value> {
     items.iter()
 }
 
+/// An XML Schema boolean's text: `true` (any case) or `1`, as the JSON and
+/// the XML decoders both read every flag, `suppr` included.
+pub(crate) fn is_true(text: &str) -> bool {
+    let text = text.trim();
+    text.eq_ignore_ascii_case("true") || text == "1"
+}
+
 /// A boolean attribute: `true`, `1`, or the strings `"true"` and `"1"`.
 pub(crate) fn flag(value: Option<&Value>) -> bool {
     match value {
         Some(Value::Bool(b)) => *b,
         // An XML Schema boolean: `true` or `1`, as the XML path reads it.
-        Some(Value::String(s)) => s.eq_ignore_ascii_case("true") || s == "1",
+        Some(Value::String(s)) => is_true(s),
         Some(Value::Number(n)) => n.as_u64() == Some(1),
         _ => false,
     }
@@ -562,7 +569,7 @@ fn parse_status(status: &Value, ts: DateTime<Utc>, batch: &mut Batch) {
             departure: parse_event(location.get("dep")),
             pass: parse_event(location.get("pass")),
             // `suppr` is an element with text `true`/`false`.
-            suppressed: text(location.get("suppr")).is_some_and(|s| s == "true"),
+            suppressed: text(location.get("suppr")).is_some_and(|s| is_true(&s)),
             ts,
         });
     }
@@ -1257,5 +1264,29 @@ mod tests {
     fn the_pport_version_is_read_from_xml() {
         let message = decode_message(&xml_fixture("real-ts-envelope.json"), Format::Auto);
         assert_eq!(message.meta.version.as_deref(), Some("18.0"));
+    }
+
+    /// `suppr` is read like every other boolean, in both renderings.
+    #[test]
+    fn suppr_accepts_one_in_both_decoders() {
+        let xml = |v: &str| {
+            format!(
+                r#"<Pport xmlns="http://www.thalesgroup.com/rtti/PushPort/v18" xmlns:f="http://www.thalesgroup.com/rtti/PushPort/Forecasts/v4" ts="2099-01-01T09:01:00Z"><uR>
+                <TS rid="209901018799001" uid="Z99001" ssd="2099-01-01"><f:Location tpl="YORK" wtd="09:31"><f:suppr>{v}</f:suppr></f:Location></TS></uR></Pport>"#
+            )
+        };
+        let json = |v: &str| {
+            let doc = serde_json::json!({ "ts": "2099-01-01T09:01:00Z", "uR": { "TS": {
+                "rid": "209901018799001", "uid": "Z99001", "ssd": "2099-01-01",
+                "Location": { "tpl": "YORK", "wtd": "09:31", "suppr": v } } } });
+            serde_json::json!({ "bytes": doc.to_string() }).to_string()
+        };
+        for (v, expected) in [("true", true), ("1", true), ("false", false), ("0", false)] {
+            let from_xml = batch_of(decode_message(xml(v).as_bytes(), Format::Auto).decoded);
+            let from_json = batch_of(decode_message(json(v).as_bytes(), Format::Auto).decoded);
+            assert_eq!(from_xml.status_calls[0].suppressed, expected, "xml {v}");
+            assert_eq!(from_json.status_calls[0].suppressed, expected, "json {v}");
+            assert_eq!(from_xml, from_json);
+        }
     }
 }

@@ -198,19 +198,36 @@ pub(crate) fn config_error(kind: &'static str) {
     metrics::counter!(metric_name(CONFIG_ERRORS), "kind" => kind).increment(1);
 }
 
-/// Notes the root `version` of a document read on `topic`: kept to digits
-/// and dots, at most 8 characters (it comes from the sender, so it must
-/// not become an unbounded label).
-pub(crate) fn pport_version(topic: &str, version: &str) {
-    let safe: String = version
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.')
-        .take(8)
-        .collect();
-    if !safe.is_empty() {
-        metrics::gauge!(metric_name(PPORT_VERSION), "topic" => topic.to_owned(), "version" => safe)
-            .set(1.0);
+/// The `Pport` version per topic last reported, so a change can zero the
+/// old series (a gauge series cannot be removed).
+static VERSIONS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// The label for a root `version`: `<1-2 digits>.<1-2 digits>` (`18.0`), else
+/// `other`. It comes from the sender, so it is never used as it is.
+fn version_label(version: &str) -> String {
+    let ok = |s: &str| (1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    match version.trim().split_once('.') {
+        Some((major, minor)) if ok(major) && ok(minor) => version.trim().to_owned(),
+        _ => "other".to_owned(),
     }
+}
+
+/// Notes the root `version` of an XML document read on `topic`:
+/// `pport_version_info{topic,version} 1` for the current one, and the
+/// previous version's series (if it differs) set to 0.
+pub(crate) fn pport_version(topic: &str, version: &str) {
+    let label = version_label(version);
+    let previous = VERSIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(topic.to_owned(), label.clone());
+    if let Some(previous) = previous.filter(|p| *p != label) {
+        metrics::gauge!(metric_name(PPORT_VERSION), "topic" => topic.to_owned(), "version" => previous)
+            .set(0.0);
+    }
+    metrics::gauge!(metric_name(PPORT_VERSION), "topic" => topic.to_owned(), "version" => label)
+        .set(1.0);
 }
 
 pub(crate) fn xml_skipped(topic: &str, element: &'static str, n: u64) {
@@ -256,33 +273,30 @@ static NEWEST: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
 /// writer's own limit (ds-core `ds_store::darwin::FUTURE_SKEW`).
 const FUTURE_SKEW: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
 
-/// `darwin_relay_future_timestamps_total{topic}`: message times more than
-/// [`FUTURE_SKEW`] ahead of the clock, which the last-message gauge ignores.
+/// `darwin_relay_future_timestamps_total{topic}`: messages whose time was
+/// more than [`FUTURE_SKEW`] ahead of the clock. Each is counted once, and
+/// its time is left out of the last-message gauge ([`is_future`]); the
+/// message itself is relayed as usual.
 pub(crate) const FUTURE_TIMESTAMPS: &str = "darwin_relay_future_timestamps_total";
 
-/// Sets [`LAST_MESSAGE`] for `topic` to `ts` (see [`last_message_at`]).
-pub(crate) fn last_message(topic: &str, ts: DateTime<Utc>) -> DateTime<Utc> {
-    last_message_at(topic, ts, Utc::now())
+/// Whether a message stamped `ts` is more than [`FUTURE_SKEW`] ahead of
+/// `now`. Such a time must not reach [`last_message`]: the gauge ratchets,
+/// so one skewed message would run it ahead and hide a real stall (the
+/// writer clamps the same way for the freshness marker). The caller checks
+/// per message, before taking the newest of a batch, so one skewed message
+/// cannot discard the batch's valid newest time.
+pub(crate) fn is_future(ts: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    ts > now + FUTURE_SKEW
+}
+
+/// Counts one message with a future time on `topic`.
+pub(crate) fn future_timestamp(topic: &str) {
+    metrics::counter!(metric_name(FUTURE_TIMESTAMPS), "topic" => topic.to_owned()).increment(1);
 }
 
 /// Sets [`LAST_MESSAGE`] for `topic` to `ts`, unless the gauge is already
-/// at a later time, or `ts` is more than [`FUTURE_SKEW`] after `now`: a
-/// message stamped in the future would otherwise ratchet the gauge ahead
-/// and hide a real stall (the writer clamps the same way for the freshness
-/// marker). Such a time is counted and ignored. Returns the time the gauge
-/// now shows (`ts` itself when nothing has been set yet and it is ignored).
-pub(crate) fn last_message_at(topic: &str, ts: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
-    if ts > now + FUTURE_SKEW {
-        metrics::counter!(metric_name(FUTURE_TIMESTAMPS), "topic" => topic.to_owned()).increment(1);
-        let shown = NEWEST
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .and_then(|map| map.get(topic).copied());
-        return shown
-            .and_then(DateTime::from_timestamp_millis)
-            .unwrap_or(now);
-    }
+/// at a later time: a replay does not age it.
+pub(crate) fn last_message(topic: &str, ts: DateTime<Utc>) {
     let ms = ts.timestamp_millis();
     let shown = {
         let mut guard = NEWEST.lock().unwrap_or_else(PoisonError::into_inner);
@@ -295,7 +309,6 @@ pub(crate) fn last_message_at(topic: &str, ts: DateTime<Utc>, now: DateTime<Utc>
     };
     metrics::gauge!(metric_name(LAST_MESSAGE), "topic" => topic.to_owned())
         .set(shown as f64 / 1000.0);
-    DateTime::from_timestamp_millis(shown).unwrap_or(ts)
 }
 
 pub(crate) fn set_consumer_lag(topic: &str, partition: i32, lag: i64) {
@@ -436,6 +449,41 @@ mod tests {
     }
 
     #[test]
+    fn the_pport_version_label_is_restricted_and_a_change_zeroes_the_old_series() {
+        assert_eq!(version_label("18.0"), "18.0");
+        assert_eq!(version_label(" 5.12 "), "5.12");
+        for bad in [
+            "",
+            "18",
+            "1.2.3",
+            "123.0",
+            "18.x",
+            "v18.0",
+            "18.0; drop",
+            "18.\u{0663}",
+        ] {
+            assert_eq!(version_label(bad), "other", "{bad:?}");
+        }
+        let rendered = render(|| {
+            pport_version("ver", "18.0");
+            pport_version("ver", "18.0");
+            pport_version("ver", "19.0");
+            pport_version("ver", "garbage");
+        });
+        let name = "distant_signal_darwin_relay_pport_version_info";
+        for series in [
+            format!("{name}{{topic=\"ver\",version=\"18.0\"}} 0"),
+            format!("{name}{{topic=\"ver\",version=\"19.0\"}} 0"),
+            format!("{name}{{topic=\"ver\",version=\"other\"}} 1"),
+        ] {
+            assert!(
+                rendered.contains(&series),
+                "{series} missing from {rendered}"
+            );
+        }
+    }
+
+    #[test]
     fn sequence_steps_are_told_apart() {
         let mut t = SequenceTracker::default();
         assert_eq!(t.observe("a", 100), SequenceStep::InOrder, "the first");
@@ -470,39 +518,14 @@ mod tests {
         }
     }
 
-    /// A message stamped in the future neither ratchets the gauge ahead nor
-    /// stops the next normal message from updating it.
     #[test]
-    fn a_future_message_time_does_not_run_the_gauge_ahead() {
+    fn a_time_past_the_skew_is_future() {
         let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let at = |s: i64| now + chrono::TimeDelta::seconds(s);
-        let rendered = render(|| {
-            assert_eq!(last_message_at("fut", at(-60), now), at(-60));
-            // A day ahead: ignored, the gauge keeps what it had.
-            assert_eq!(last_message_at("fut", at(86_400), now), at(-60));
-            // Just inside the writer's skew counts.
-            assert_eq!(last_message_at("fut", at(119), now), at(119));
-        });
-        let name = "distant_signal_darwin_relay_last_message_timestamp_seconds";
-        assert!(
-            rendered.contains(&format!("{name}{{topic=\"fut\"}} 1800000119")),
-            "{rendered}"
-        );
-        assert!(
-            rendered
-                .contains("distant_signal_darwin_relay_future_timestamps_total{topic=\"fut\"} 1"),
-            "{rendered}"
-        );
-        // After the ignored one, a normal later message still updates.
-        let rendered = render(|| {
-            assert_eq!(last_message_at("fut2", at(-60), now), at(-60));
-            let _ = last_message_at("fut2", at(86_400), now);
-            assert_eq!(last_message_at("fut2", at(-10), now), at(-10));
-        });
-        assert!(
-            rendered.contains(&format!("{name}{{topic=\"fut2\"}} 1799999990")),
-            "{rendered}"
-        );
+        assert!(!is_future(at(-3600), now));
+        assert!(!is_future(at(120), now), "exactly the skew still counts");
+        assert!(is_future(at(121), now));
+        assert!(is_future(at(86_400), now));
     }
 
     /// A replayed (older) batch does not move a topic's last-message gauge
@@ -512,14 +535,10 @@ mod tests {
         let base = DateTime::from_timestamp(Utc::now().timestamp() - 3600, 0).unwrap();
         let at = |s: i64| base + chrono::TimeDelta::seconds(s);
         let rendered = render(|| {
-            assert_eq!(last_message("lm-a", at(100)), at(100));
-            assert_eq!(
-                last_message("lm-a", at(40)),
-                at(100),
-                "a replay moved it back"
-            );
-            assert_eq!(last_message("lm-b", at(10)), at(10));
-            assert_eq!(last_message("lm-a", at(200)), at(200));
+            last_message("lm-a", at(100));
+            last_message("lm-a", at(40)); // a replay must not move it back
+            last_message("lm-b", at(10));
+            last_message("lm-a", at(200));
         });
         let name = "distant_signal_darwin_relay_last_message_timestamp_seconds";
         assert!(

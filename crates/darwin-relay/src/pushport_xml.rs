@@ -497,7 +497,7 @@ impl Parser {
                 }
             }
             Frame::Suppr => {
-                let on = self.text.trim() == "true";
+                let on = crate::pushport::is_true(&self.text);
                 if let Some(Frame::Loc(call)) = self.stack.last_mut() {
                     call.suppressed = on;
                 }
@@ -1058,6 +1058,37 @@ mod tests {
         assert_eq!(plat("&lt;&gt;&quot;&apos;"), Ok(Some("<>\"'".to_owned())));
         assert!(matches!(plat("1&custom;"), Err(DecodeError::Xml(_))));
         assert!(plat("1&#xZZ;").is_err());
+    }
+
+    /// An invalid character reference is a decode error (malformed), never a
+    /// panic: NUL, a surrogate, past U+10FFFF, an overflowing number, no
+    /// digits.
+    #[test]
+    fn invalid_character_references_are_errors() {
+        for reference in [
+            "&#0;",
+            "&#x0;",
+            "&#xD800;",
+            "&#xDFFF;",
+            "&#x110000;",
+            "&#99999999999999999999;",
+            "&#xFFFFFFFFFFFFFFFFFF;",
+            "&#;",
+            "&#x;",
+            "&;",
+        ] {
+            let xml = pport(
+                "fc",
+                &format!(
+                    "<uR><TS rid=\"202612148918459\" uid=\"Y18459\" ssd=\"2026-12-14\">\
+                     <fc:Location tpl=\"A\"><fc:plat>1{reference}</fc:plat></fc:Location></TS></uR>"
+                ),
+            );
+            assert!(
+                matches!(parse_xml(xml.as_bytes(), None), Err(DecodeError::Xml(_))),
+                "{reference} was accepted"
+            );
+        }
     }
 
     /// Location-level reasons and uncertainty are counted by name, not as

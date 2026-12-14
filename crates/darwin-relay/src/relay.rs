@@ -182,6 +182,12 @@ struct Accumulator {
 
 impl Accumulator {
     fn add(&mut self, record: &Record, formats: &Formats) {
+        self.add_at(record, formats, Utc::now());
+    }
+
+    /// [`Self::add`] with the clock given: a message time more than the
+    /// writer's skew past `now` is a future time.
+    fn add_at(&mut self, record: &Record, formats: &Formats, now: DateTime<Utc>) {
         self.records += 1;
         self.offsets
             .entry((record.topic.clone(), record.partition))
@@ -204,11 +210,18 @@ impl Accumulator {
         match message.decoded {
             Ok(Decoded::Document(batch)) => {
                 metrics::record("document", &record.topic);
+                // A message stamped in the future is counted and left out of
+                // the newest time, before the max: it must not discard the
+                // batch's valid newest time. It is still merged and published.
                 if let Some(ts) = batch.newest_ts() {
-                    self.newest
-                        .entry(record.topic.clone())
-                        .and_modify(|newest| *newest = (*newest).max(ts))
-                        .or_insert(ts);
+                    if metrics::is_future(ts, now) {
+                        metrics::future_timestamp(&record.topic);
+                    } else {
+                        self.newest
+                            .entry(record.topic.clone())
+                            .and_modify(|newest| *newest = (*newest).max(ts))
+                            .or_insert(ts);
+                    }
                 }
                 self.batch.merge(batch);
             }
@@ -670,12 +683,57 @@ mod tests {
     #[tokio::test]
     async fn the_newest_message_is_tracked_per_topic() {
         let mut acc = Accumulator::default();
-        acc.add(&on("old", record(1, ts_at(30))), &Formats::default());
-        acc.add(&on("old", record(2, ts_at(5))), &Formats::default());
-        acc.add(&on("new", record(1, ts_at(10))), &Formats::default());
+        // The fixture times are in 2099: take the clock there too.
+        let now = DateTime::parse_from_rfc3339("2099-01-01T09:05:00Z")
+            .unwrap()
+            .to_utc();
+        let formats = Formats::default();
+        acc.add_at(&on("old", record(1, ts_at(30))), &formats, now);
+        acc.add_at(&on("old", record(2, ts_at(5))), &formats, now);
+        acc.add_at(&on("new", record(1, ts_at(10))), &formats, now);
         let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().to_utc();
         assert_eq!(acc.newest["old"], at("2099-01-01T09:01:30.1+00:00"));
         assert_eq!(acc.newest["new"], at("2099-01-01T09:01:10.1+00:00"));
+    }
+
+    /// One future-stamped message in a batch is counted once and left out
+    /// of the newest time, but is still published and committed; the
+    /// batch's valid newest message sets the gauge.
+    #[tokio::test]
+    async fn a_future_message_in_a_batch_does_not_discard_the_valid_newest_time() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        let normal = DateTime::from_timestamp(Utc::now().timestamp() - 60, 0).unwrap();
+        let stamp = |ts: &str| {
+            String::from_utf8(fixture("ts.json"))
+                .unwrap()
+                .replace("2099-01-01T09:01:00.1+00:00", ts)
+                .into_bytes()
+        };
+        let (source, sink) = relay(vec![
+            on("fut", record(1, stamp(&normal.to_rfc3339()))),
+            // 2099: far past the skew. Its time is the batch's newest row.
+            on("fut", record(2, ts_at(0))),
+        ])
+        .await;
+        assert_eq!(
+            sink.published.len(),
+            1,
+            "the future message is still published"
+        );
+        assert_eq!(source.committed, vec![vec![("fut".to_owned(), 0, 2)]]);
+        let rendered = handle.render();
+        let name = "distant_signal_darwin_relay_last_message_timestamp_seconds";
+        assert!(
+            rendered.contains(&format!("{name}{{topic=\"fut\"}} {}", normal.timestamp())),
+            "{rendered}"
+        );
+        assert!(
+            rendered
+                .contains("distant_signal_darwin_relay_future_timestamps_total{topic=\"fut\"} 1\n"),
+            "{rendered}"
+        );
     }
 
     /// A topic in another format: XML, binary, empty and non-Push-Port
