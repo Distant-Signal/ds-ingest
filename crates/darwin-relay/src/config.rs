@@ -29,6 +29,15 @@ pub(crate) struct Config {
     /// both. See [`Config::topics`] and docs/darwin-pushport.md.
     #[arg(long, env, value_delimiter = ',')]
     pub darwin_topics: Vec<String>,
+    /// The payload format each topic is expected to carry, comma-separated
+    /// `topic=format` pairs (`DARWIN_TOPIC_FORMATS`): `auto` (the default
+    /// for a topic with no entry: JSON or XML, decided from the first
+    /// bytes), `json` (the JSON rendering; XML is skipped) or `jms-json-xml`
+    /// (a JMS JSON envelope holding base64 Push Port XML; JSON is refused).
+    /// Whatever the setting, a record that does not decode is counted and
+    /// skipped, never fatal.
+    #[arg(long, env, value_delimiter = ',')]
+    pub darwin_topic_formats: Vec<String>,
     /// The RDM-issued consumer group (secret key `consumer-group`).
     #[arg(long, env)]
     pub kafka_consumer_group: String,
@@ -148,6 +157,14 @@ pub(crate) struct Config {
     pub metrics_port: u16,
 }
 
+/// A `DARWIN_TOPIC_FORMATS` entry that was ignored, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfigError {
+    /// `malformed_entry`, `unknown_topic`, `unknown_format` or `duplicate_topic`.
+    pub kind: &'static str,
+    pub entry: String,
+}
+
 /// The most topics one relay subscribes to.
 const MAX_TOPICS: usize = 8;
 
@@ -164,6 +181,52 @@ fn valid_topic(name: &str) -> bool {
 }
 
 impl Config {
+    /// The expected format of each topic read: the `DARWIN_TOPIC_FORMATS`
+    /// entries, `auto` for the rest, and the entries that were ignored.
+    ///
+    /// A bad entry (no `=`, a topic that is not read, an unknown format, a
+    /// repeat) is **not** fatal: the relay is one replica rolled with
+    /// `Recreate`, so refusing to start on a typo in an optional setting
+    /// would be a full outage (and the documented rollback of unsetting
+    /// `DARWIN_TOPICS` leaves any `DARWIN_TOPIC_FORMATS` naming a topic no
+    /// longer read). The entry is ignored (that topic stays `auto`, which
+    /// reads either format) and returned for the caller to log and count.
+    /// An illegal topic name in `DARWIN_TOPICS` stays fatal
+    /// ([`Config::topics`]): that is a real misconfiguration of what is read.
+    pub(crate) fn formats(&self) -> (crate::relay::Formats, Vec<ConfigError>) {
+        let topics = self.topics().unwrap_or_default();
+        let mut formats = crate::relay::Formats::default();
+        let mut errors = Vec::new();
+        for entry in self.darwin_topic_formats.iter().map(|e| e.trim()) {
+            if entry.is_empty() {
+                continue;
+            }
+            let bad = |kind: &'static str| ConfigError {
+                kind,
+                entry: entry.to_owned(),
+            };
+            let Some((topic, format)) = entry.split_once('=') else {
+                errors.push(bad("malformed_entry"));
+                continue;
+            };
+            let (topic, format) = (topic.trim(), format.trim());
+            if !topics.iter().any(|t| t == topic) {
+                errors.push(bad("unknown_topic"));
+                continue;
+            }
+            let Ok(format) = <crate::pushport::Format as clap::ValueEnum>::from_str(format, true)
+            else {
+                errors.push(bad("unknown_format"));
+                continue;
+            };
+            if !formats.set(topic, format) {
+                // The first entry for the topic stands.
+                errors.push(bad("duplicate_topic"));
+            }
+        }
+        (formats, errors)
+    }
+
     /// The topics to subscribe to: `DARWIN_TOPICS` (trimmed, empty items
     /// dropped, repeats removed, order kept) when it names any, else
     /// `KAFKA_TOPIC` as given. Refuses an illegal name (a typo that would
@@ -278,6 +341,69 @@ mod tests {
             .find(|a| a.get_id() == "darwin_topics")
             .and_then(|a| a.get_env().map(|e| e.to_string_lossy().into_owned()));
         assert_eq!(arg.as_deref(), Some("DARWIN_TOPICS"));
+    }
+
+    #[test]
+    fn topic_formats_default_to_auto_and_parse_per_topic() {
+        use crate::pushport::Format;
+        let (formats, errors) = parse(&[]).formats();
+        assert_eq!(formats.get("example-topic"), Format::Auto);
+        assert_eq!(errors.len(), 0);
+        let config = parse(&[
+            "--darwin-topics",
+            "old-topic,new-topic",
+            "--darwin-topic-formats",
+            "old-topic=json, new-topic=jms-json-xml",
+        ]);
+        let (formats, errors) = config.formats();
+        assert_eq!(errors.len(), 0);
+        assert_eq!(formats.get("old-topic"), Format::Json);
+        assert_eq!(formats.get("new-topic"), Format::JmsJsonXml);
+        assert_eq!(formats.get("elsewhere"), Format::Auto);
+    }
+
+    /// Each kind of bad entry is reported, ignored (the topic stays `auto`)
+    /// and never stops the relay starting.
+    #[test]
+    fn bad_topic_format_entries_are_ignored_and_reported_by_kind() {
+        use crate::pushport::Format;
+        for (entry, kind) in [
+            ("example-topic", "malformed_entry"),
+            ("example-topic=yaml", "unknown_format"),
+            ("other-topic=json", "unknown_topic"),
+        ] {
+            let (formats, errors) = parse(&["--darwin-topic-formats", entry]).formats();
+            assert_eq!(
+                errors,
+                vec![ConfigError {
+                    kind,
+                    entry: entry.to_owned()
+                }]
+            );
+            assert_eq!(formats.get("example-topic"), Format::Auto, "{entry}");
+        }
+        // A repeat: the first entry stands.
+        let (formats, errors) = parse(&[
+            "--darwin-topic-formats",
+            "example-topic=json,example-topic=jms-json-xml",
+        ])
+        .formats();
+        assert_eq!(
+            errors.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            ["duplicate_topic"]
+        );
+        assert_eq!(formats.get("example-topic"), Format::Json);
+        // A good entry beside a bad one still applies.
+        let (formats, errors) =
+            parse(&["--darwin-topic-formats", "example-topic=json,nope=json"]).formats();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(formats.get("example-topic"), Format::Json);
+        // The rollback case: DARWIN_TOPICS unset, formats still naming the new topic.
+        let (_, errors) = parse(&["--darwin-topic-formats", "new-topic=jms-json-xml"]).formats();
+        assert_eq!(
+            errors.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            ["unknown_topic"]
+        );
     }
 
     #[test]

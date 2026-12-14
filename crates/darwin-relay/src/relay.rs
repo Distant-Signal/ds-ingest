@@ -54,7 +54,30 @@ use ingest_stream::{EncodedEntry, Envelope, EnvelopeError, SchemaId};
 
 use crate::kafka::{Record, RecordSource};
 use crate::metrics;
-use crate::pushport::{self, Decoded};
+use crate::pushport::{self, Decoded, Format};
+
+/// The payload format expected of each topic (`DARWIN_TOPIC_FORMATS`);
+/// `auto` for a topic with no entry.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Formats(HashMap<String, Format>);
+
+impl Formats {
+    /// Sets `topic`'s format unless it already has one (the first entry
+    /// for a topic stands). Returns whether it was set.
+    pub(crate) fn set(&mut self, topic: &str, format: Format) -> bool {
+        match self.0.entry(topic.to_owned()) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(format);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    }
+
+    pub(crate) fn get(&self, topic: &str) -> Format {
+        self.0.get(topic).copied().unwrap_or_default()
+    }
+}
 
 /// Where a batch goes; [`ProducerSink`] in production, a fake in tests.
 #[async_trait]
@@ -158,13 +181,13 @@ struct Accumulator {
 }
 
 impl Accumulator {
-    fn add(&mut self, record: &Record) {
-        self.add_at(record, Utc::now());
+    fn add(&mut self, record: &Record, formats: &Formats) {
+        self.add_at(record, formats, Utc::now());
     }
 
     /// [`Self::add`] with the clock given: a message time more than the
     /// writer's skew past `now` is a future time.
-    fn add_at(&mut self, record: &Record, now: DateTime<Utc>) {
+    fn add_at(&mut self, record: &Record, formats: &Formats, now: DateTime<Utc>) {
         self.records += 1;
         self.offsets
             .entry((record.topic.clone(), record.partition))
@@ -174,7 +197,17 @@ impl Accumulator {
                 last: record.offset,
                 first_timestamp_ms: record.timestamp_ms,
             });
-        match pushport::decode_record(&record.payload) {
+        let message = pushport::decode_message(&record.payload, formats.get(&record.topic));
+        if let Some(sequence) = message.meta.sequence {
+            metrics::sequence(&record.topic, sequence);
+        }
+        if let Some(version) = &message.meta.version {
+            metrics::pport_version(&record.topic, version);
+        }
+        for (element, n) in &message.meta.skipped {
+            metrics::xml_skipped(&record.topic, element, *n);
+        }
+        match message.decoded {
             Ok(Decoded::Document(batch)) => {
                 metrics::record("document", &record.topic);
                 // A message stamped in the future is counted and left out of
@@ -274,11 +307,12 @@ pub(crate) async fn run_cycle<S: RecordSource, K: BatchSink>(
     source: &mut S,
     sink: &mut K,
     limits: Limits,
+    formats: &Formats,
 ) -> anyhow::Result<Cycle> {
     let mut acc = Accumulator::default();
     // The first record may take as long as the topic is quiet.
     if let Some(record) = source.recv(None).await? {
-        acc.add(&record);
+        acc.add(&record, formats);
     }
     let deadline = tokio::time::Instant::now() + limits.max_age;
     while acc.records > 0 && acc.records < limits.max_records {
@@ -287,7 +321,7 @@ pub(crate) async fn run_cycle<S: RecordSource, K: BatchSink>(
             break;
         }
         match source.recv(Some(left)).await {
-            Ok(Some(record)) => acc.add(&record),
+            Ok(Some(record)) => acc.add(&record, formats),
             Ok(None) => break,
             // The records already read are good: publish and commit them,
             // and let the next cycle retry the receive.
@@ -479,7 +513,7 @@ mod tests {
             committed: Vec::new(),
         };
         let mut sink = FakeSink::default();
-        let cycle = run_cycle(&mut source, &mut sink, LIMITS)
+        let cycle = run_cycle(&mut source, &mut sink, LIMITS, &Formats::default())
             .await
             .expect("cycle");
         assert!(matches!(cycle, Cycle::Committed { records: 3, .. }));
@@ -505,7 +539,11 @@ mod tests {
             fail: true,
             ..FakeSink::default()
         };
-        assert!(run_cycle(&mut source, &mut sink, LIMITS).await.is_err());
+        assert!(
+            run_cycle(&mut source, &mut sink, LIMITS, &Formats::default())
+                .await
+                .is_err()
+        );
         assert_eq!(source.committed, [] as [Vec<(String, i32, i64)>; 0]);
     }
 
@@ -520,7 +558,7 @@ mod tests {
             committed: Vec::new(),
         };
         let mut sink = FakeSink::default();
-        run_cycle(&mut source, &mut sink, LIMITS)
+        run_cycle(&mut source, &mut sink, LIMITS, &Formats::default())
             .await
             .expect("cycle");
         assert_eq!(sink.published, []);
@@ -544,7 +582,7 @@ mod tests {
             committed: Vec::new(),
         };
         let mut sink = FakeSink::default();
-        run_cycle(&mut source, &mut sink, LIMITS)
+        run_cycle(&mut source, &mut sink, LIMITS, &Formats::default())
             .await
             .expect("cycle");
         assert_eq!(sink.published, []);
@@ -575,6 +613,10 @@ mod tests {
     }
 
     async fn relay(records: Vec<Record>) -> (FakeSource, FakeSink) {
+        relay_with(records, &Formats::default()).await
+    }
+
+    async fn relay_with(records: Vec<Record>, formats: &Formats) -> (FakeSource, FakeSink) {
         let mut source = FakeSource {
             records: VecDeque::from(records),
             committed: Vec::new(),
@@ -584,7 +626,7 @@ mod tests {
             max_age: Duration::from_secs(5),
             max_records: 100,
         };
-        run_cycle(&mut source, &mut sink, limits)
+        run_cycle(&mut source, &mut sink, limits, formats)
             .await
             .expect("cycle");
         (source, sink)
@@ -645,9 +687,10 @@ mod tests {
         let now = DateTime::parse_from_rfc3339("2099-01-01T09:05:00Z")
             .unwrap()
             .to_utc();
-        acc.add_at(&on("old", record(1, ts_at(30))), now);
-        acc.add_at(&on("old", record(2, ts_at(5))), now);
-        acc.add_at(&on("new", record(1, ts_at(10))), now);
+        let formats = Formats::default();
+        acc.add_at(&on("old", record(1, ts_at(30))), &formats, now);
+        acc.add_at(&on("old", record(2, ts_at(5))), &formats, now);
+        acc.add_at(&on("new", record(1, ts_at(10))), &formats, now);
         let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().to_utc();
         assert_eq!(acc.newest["old"], at("2099-01-01T09:01:30.1+00:00"));
         assert_eq!(acc.newest["new"], at("2099-01-01T09:01:10.1+00:00"));
@@ -716,8 +759,7 @@ mod tests {
         assert_eq!(source.committed, vec![vec![("odd".to_owned(), 0, 5)]]);
         let rendered = handle.render();
         for series in [
-            "distant_signal_darwin_relay_records_total{outcome=\"xml\",topic=\"odd\"} 1",
-            "distant_signal_darwin_relay_records_total{outcome=\"malformed\",topic=\"odd\"} 3",
+            "distant_signal_darwin_relay_records_total{outcome=\"malformed\",topic=\"odd\"} 4",
             "distant_signal_darwin_relay_records_total{outcome=\"document\",topic=\"odd\"} 1",
             // The fixture is stamped 2099: ignored by the last-message gauge.
             "distant_signal_darwin_relay_future_timestamps_total{topic=\"odd\"} 1",
@@ -727,6 +769,155 @@ mod tests {
                 "{series} missing from {rendered}"
             );
         }
+    }
+
+    /// A topic configured for JSON only counts XML as `xml` and skips it.
+    #[tokio::test]
+    async fn xml_on_a_json_only_topic_is_counted_as_xml() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        let mut formats = Formats::default();
+        formats.set("jsononly", Format::Json);
+        let xml = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/xml/real-ts.xml"),
+        )
+        .unwrap();
+        let (source, sink) = relay_with(
+            vec![
+                on("jsononly", record(1, xml.clone())),
+                on("jsononly", record(2, ts_at(0))),
+            ],
+            &formats,
+        )
+        .await;
+        assert_eq!(sink.published.len(), 1);
+        assert_eq!(source.committed, vec![vec![("jsononly".to_owned(), 0, 2)]]);
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(
+                "distant_signal_darwin_relay_records_total{outcome=\"xml\",topic=\"jsononly\"} 1"
+            ),
+            "{rendered}"
+        );
+    }
+
+    /// The real topic-3 envelope, relayed: rows published, sequence gaps
+    /// and skipped XML elements counted per topic, offsets committed.
+    #[tokio::test]
+    async fn xml_envelopes_are_relayed_with_sequence_and_skipped_element_counts() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        let envelope = |sequence: u64, inner: &str| {
+            use base64::Engine as _;
+            serde_json::json!({ "type": "json", "data": {
+                "messageID": "ID:x", "timestamp": 1_797_239_779_591_i64,
+                "properties": { "PushPortSequence": { "string": sequence.to_string() } },
+                "bytes": base64::engine::general_purpose::STANDARD.encode(inner) } })
+            .to_string()
+            .into_bytes()
+        };
+        let real = String::from_utf8(
+            std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/xml/real-ts.xml"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let with_alarm = real.replace(
+            "<uR updateOrigin=\"Darwin\">",
+            "<uR updateOrigin=\"Darwin\"><alarm/>",
+        );
+        let (source, sink) = relay(vec![
+            on("x3", record(1, envelope(100, &real))),
+            on("x3", record(2, envelope(101, &with_alarm))),
+            // 102 to 104 never arrive.
+            on("x3", record(3, envelope(105, &real))),
+        ])
+        .await;
+        assert_eq!(sink.published.len(), 1);
+        assert_eq!(
+            sink.published[0].1.status_calls.len(),
+            4,
+            "three copies merged to one set"
+        );
+        assert_eq!(source.committed, vec![vec![("x3".to_owned(), 0, 3)]]);
+        let rendered = handle.render();
+        for series in [
+            "distant_signal_darwin_relay_records_total{outcome=\"document\",topic=\"x3\"} 3",
+            "distant_signal_darwin_relay_last_sequence{topic=\"x3\"} 105",
+            "distant_signal_darwin_relay_sequence_gaps_total{topic=\"x3\"} 1",
+            "distant_signal_darwin_relay_sequence_missed_total{topic=\"x3\"} 3",
+            "distant_signal_darwin_relay_xml_elements_skipped_total{topic=\"x3\",element=\"alarm\"} 1",
+        ] {
+            assert!(
+                rendered.contains(series),
+                "{series} missing from {rendered}"
+            );
+        }
+    }
+
+    /// The old topic delivers a JSON update and the new one the same update
+    /// as XML (different Darwin times for the same locations), in either
+    /// order: the batch holds the same rows, the newest per key.
+    #[tokio::test]
+    async fn json_on_one_topic_and_xml_on_the_other_give_the_same_final_rows() {
+        let at = |s: &str| format!("2026-12-14T09:{s}+00:00");
+        let json_update = |ts: &str, platform: &str, et: &str| {
+            let doc = serde_json::json!({ "ts": at(ts), "version": "18.0", "uR": { "TS": {
+                "rid": "202612148918459", "uid": "Y18459", "ssd": "2026-12-14",
+                "Location": { "tpl": "QUENBRO", "wtd": "09:07", "dep": { "et": et, "src": "Darwin" },
+                              "plat": { "": platform, "conf": "true" } } } } });
+            serde_json::json!({ "bytes": doc.to_string() })
+                .to_string()
+                .into_bytes()
+        };
+        let xml_update = |ts: &str, platform: &str, et: &str| {
+            use base64::Engine as _;
+            let xml = format!(
+                "<Pport xmlns=\"http://www.thalesgroup.com/rtti/PushPort/v18\" \
+                 xmlns:fc=\"http://www.thalesgroup.com/rtti/PushPort/Forecasts/v4\" ts=\"{}\">\
+                 <uR><TS rid=\"202612148918459\" uid=\"Y18459\" ssd=\"2026-12-14\">\
+                 <fc:Location tpl=\"QUENBRO\" wtd=\"09:07\"><fc:dep et=\"{et}\" src=\"Darwin\"/>\
+                 <fc:plat conf=\"true\">{platform}</fc:plat></fc:Location></TS></uR></Pport>",
+                at(ts)
+            );
+            serde_json::json!({ "type": "json", "data": {
+                "bytes": base64::engine::general_purpose::STANDARD.encode(xml) } })
+            .to_string()
+            .into_bytes()
+        };
+        let mut formats = Formats::default();
+        formats.set("old", Format::Json);
+        formats.set("new", Format::JmsJsonXml);
+        // Newer update on the XML topic, an older one on the JSON topic.
+        let order_a = vec![
+            on("old", record(1, json_update("16:00", "2", "16"))),
+            on("new", record(1, xml_update("17:00", "3", "18"))),
+        ];
+        let order_b = vec![order_a[1].clone(), order_a[0].clone()];
+        let (_, a) = relay_with(order_a, &formats).await;
+        let (_, b) = relay_with(order_b, &formats).await;
+        assert_eq!(a.published[0].1, b.published[0].1, "order changed the rows");
+        let call = &a.published[0].1.status_calls[0];
+        assert_eq!(
+            call.platform.as_ref().unwrap().number,
+            "3",
+            "the newer update wins"
+        );
+        assert_eq!(call.departure.as_ref().unwrap().et.as_deref(), Some("18"));
+        // And the same update on both topics, whichever format: one set of rows.
+        let (_, same) = relay_with(
+            vec![
+                on("old", record(2, json_update("17:00", "3", "18"))),
+                on("new", record(2, xml_update("17:00", "3", "18"))),
+            ],
+            &formats,
+        )
+        .await;
+        assert_eq!(same.published[0].1, a.published[0].1);
     }
 
     #[test]
@@ -764,7 +955,7 @@ mod tests {
     fn key_of(records: &[Record]) -> String {
         let mut acc = Accumulator::default();
         for record in records {
-            acc.add(record);
+            acc.add(record, &Formats::default());
         }
         acc.key()
     }
