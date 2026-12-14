@@ -63,6 +63,13 @@ pub(crate) const SEQUENCE_REGRESSIONS: &str = "darwin_relay_sequence_regressions
 /// elements read past without keeping them, by name (`alarm`,
 /// `trainAlert`, ..., `other`).
 pub(crate) const XML_SKIPPED: &str = "darwin_relay_xml_elements_skipped_total";
+/// `darwin_relay_config_errors_total{kind}`: optional settings that were
+/// ignored at start (`malformed_entry`, `unknown_topic`, `unknown_format`,
+/// `duplicate_topic` for a `DARWIN_TOPIC_FORMATS` entry).
+pub(crate) const CONFIG_ERRORS: &str = "darwin_relay_config_errors_total";
+/// `darwin_relay_pport_version_info{topic,version} 1`: the `Pport` version
+/// (`18.0`) of the newest document read on the topic.
+pub(crate) const PPORT_VERSION: &str = "darwin_relay_pport_version_info";
 /// `darwin_relay_errors_total{operation}`.
 pub(crate) const ERRORS: &str = "darwin_relay_errors_total";
 /// `darwin_relay_offset_resets_total{reason,topic}`: partitions whose read
@@ -187,6 +194,25 @@ pub(crate) fn sequence(topic: &str, sequence: u64) {
     }
 }
 
+pub(crate) fn config_error(kind: &'static str) {
+    metrics::counter!(metric_name(CONFIG_ERRORS), "kind" => kind).increment(1);
+}
+
+/// Notes the root `version` of a document read on `topic`: kept to digits
+/// and dots, at most 8 characters (it comes from the sender, so it must
+/// not become an unbounded label).
+pub(crate) fn pport_version(topic: &str, version: &str) {
+    let safe: String = version
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .take(8)
+        .collect();
+    if !safe.is_empty() {
+        metrics::gauge!(metric_name(PPORT_VERSION), "topic" => topic.to_owned(), "version" => safe)
+            .set(1.0);
+    }
+}
+
 pub(crate) fn xml_skipped(topic: &str, element: &'static str, n: u64) {
     metrics::counter!(
         metric_name(XML_SKIPPED),
@@ -285,6 +311,14 @@ pub(crate) fn set_consumer_lag(topic: &str, partition: i32, lag: i64) {
 /// one.
 pub(crate) fn register(topics: &[String]) {
     metrics::counter!(metric_name(BATCHES)).increment(0);
+    for kind in [
+        "malformed_entry",
+        "unknown_topic",
+        "unknown_format",
+        "duplicate_topic",
+    ] {
+        metrics::counter!(metric_name(CONFIG_ERRORS), "kind" => kind).increment(0);
+    }
     metrics::counter!(metric_name(STATUS_ELEMENTS)).increment(0);
     for level in ["service", "location"] {
         metrics::counter!(metric_name(LATE_REASONS), "level" => level).increment(0);

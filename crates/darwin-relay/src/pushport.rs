@@ -92,6 +92,8 @@ pub(crate) enum Format {
 /// What a record says about itself outside its document.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Meta {
+    /// The root's `version` (`18.0`), when the document has one.
+    pub version: Option<String>,
     /// The Push Port sequence (`properties.PushPortSequence`), which counts
     /// up by one per message at the source: a jump is messages missed.
     pub sequence: Option<u64>,
@@ -151,7 +153,7 @@ fn decode_inner(value: &[u8], format: Format, meta: &mut Meta) -> Result<Decoded
     // at once.
     let mut root: Value = {
         let value = maybe_gunzip(value)?;
-        let trimmed = trim_ascii(&value);
+        let trimmed = trim_ascii(strip_bom(&value));
         if trimmed.first() == Some(&b'<') {
             // A bare XML document as the whole value.
             return xml_document(trimmed, format, None, meta);
@@ -169,15 +171,28 @@ fn decode_inner(value: &[u8], format: Format, meta: &mut Meta) -> Result<Decoded
         .get("timestamp")
         .and_then(Value::as_i64)
         .and_then(DateTime::from_timestamp_millis);
-    let Some(bytes) = root.get_mut("bytes") else {
+    // The payload is `bytes`; a text message (`messageType: "text"`) has
+    // `bytes` null and the payload in `text`, as the same kinds of value
+    // (JSON text, XML, or base64): what it is is decided from its content.
+    let field = match root.get("bytes") {
+        None => root.get("text").filter(|t| t.is_string()).map(|_| "text"),
+        Some(Value::Null) => Some("text"),
+        Some(_) => Some("bytes"),
+    };
+    let Some(field) = field else {
         // A bare document (as a test or a replay tool sends it).
         return json_document(format, &root, envelope_ts);
     };
-    let Value::String(payload) = bytes.take() else {
+    let Some(Value::String(payload)) = root.get_mut(field).map(Value::take) else {
         return Err(DecodeError::UnknownPayload);
     };
     drop(root);
-    decode_payload(payload.trim(), format, envelope_ts, meta)
+    decode_payload(
+        payload.trim().trim_start_matches('\u{feff}').trim(),
+        format,
+        envelope_ts,
+        meta,
+    )
 }
 
 /// `properties.PushPortSequence.string` of an envelope.
@@ -218,6 +233,7 @@ fn xml_document(
     }
     let parsed = crate::pushport_xml::parse_xml(xml, envelope_ts)?;
     meta.skipped = parsed.skipped.into_iter().collect();
+    meta.version = parsed.version;
     if !parsed.saw_update {
         return Ok(Decoded::Heartbeat);
     }
@@ -253,7 +269,7 @@ fn decode_payload(
         .map_err(|_| DecodeError::UnknownPayload)?;
     let text = {
         let raw = maybe_gunzip(&raw)?;
-        std::str::from_utf8(trim_ascii(&raw))
+        std::str::from_utf8(trim_ascii(strip_bom(&raw)))
             .map_err(|_| DecodeError::UnknownPayload)?
             .to_owned()
     };
@@ -276,6 +292,11 @@ fn parse_text(
     let doc: Value =
         serde_json::from_str(text).map_err(|err| DecodeError::NotJson(err.to_string()))?;
     json_document(format, &doc, envelope_ts)
+}
+
+/// `bytes` without a leading UTF-8 byte order mark.
+fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
 fn trim_ascii(bytes: &[u8]) -> &[u8] {
@@ -320,11 +341,13 @@ pub(crate) fn many(value: Option<&Value>) -> impl Iterator<Item = &Value> {
     items.iter()
 }
 
-/// A boolean attribute: `true`, or the string `"true"`.
+/// A boolean attribute: `true`, `1`, or the strings `"true"` and `"1"`.
 pub(crate) fn flag(value: Option<&Value>) -> bool {
     match value {
         Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        // An XML Schema boolean: `true` or `1`, as the XML path reads it.
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("true") || s == "1",
+        Some(Value::Number(n)) => n.as_u64() == Some(1),
         _ => false,
     }
 }
@@ -1124,5 +1147,115 @@ mod tests {
         assert_eq!(seq(serde_json::json!(31)), Some(31));
         assert_eq!(seq(serde_json::json!({ "string": "abc" })), None);
         assert_eq!(seq(serde_json::json!({ "string": null })), None);
+    }
+
+    /// A UTF-8 byte order mark before the document or the envelope does not
+    /// hide it (a BOM before `<?xml` or a `{`).
+    #[test]
+    fn a_leading_byte_order_mark_is_ignored() {
+        let bom = |bytes: &[u8]| [&[0xEF_u8, 0xBB, 0xBF][..], bytes].concat();
+        let from_envelope =
+            batch_of(decode_message(&xml_fixture("real-ts-envelope.json"), Format::Auto).decoded);
+        assert_eq!(
+            batch_of(
+                decode_message(&bom(&xml_fixture("real-ts-envelope.json")), Format::Auto).decoded
+            ),
+            from_envelope
+        );
+        assert_eq!(
+            batch_of(decode_message(&bom(&xml_fixture("real-ts.xml")), Format::Auto).decoded),
+            from_envelope
+        );
+        // A BOM in front of the XML inside `bytes` (base64) or as text.
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(bom(&xml_fixture("real-ts.xml")));
+        let wrapped = serde_json::json!({ "bytes": encoded }).to_string();
+        assert_eq!(
+            batch_of(decode_message(wrapped.as_bytes(), Format::Auto).decoded),
+            from_envelope
+        );
+        let text = String::from_utf8(bom(&xml_fixture("real-ts.xml"))).unwrap();
+        let wrapped = serde_json::json!({ "bytes": text }).to_string();
+        assert_eq!(
+            batch_of(decode_message(wrapped.as_bytes(), Format::Auto).decoded),
+            from_envelope
+        );
+    }
+
+    /// A text message (`messageType: "text"`) has `bytes` null and its
+    /// payload in `text`: XML, JSON text or base64, told apart by content,
+    /// as for `bytes`.
+    #[test]
+    fn a_text_message_payload_is_read_from_text() {
+        let xml = String::from_utf8(xml_fixture("real-ts.xml")).unwrap();
+        let expected = batch_of(decode_message(&xml_fixture("real-ts.xml"), Format::Auto).decoded);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&xml);
+        for payload in [xml.as_str(), b64.as_str()] {
+            for wrapped in [
+                serde_json::json!({ "messageType": "text", "bytes": null, "text": payload }),
+                serde_json::json!({ "type": "json", "data": { "messageType": "text", "bytes": null, "text": payload } }),
+                serde_json::json!({ "text": payload }),
+            ] {
+                let wrapped = wrapped.to_string();
+                assert_eq!(
+                    batch_of(decode_message(wrapped.as_bytes(), Format::Auto).decoded),
+                    expected,
+                    "{wrapped:.120}"
+                );
+            }
+        }
+        // The JSON rendering as text; and both null is an error, not a document.
+        let json =
+            serde_json::json!({ "bytes": null, "text": "{\"ts\":\"2026-12-14T09:16:19Z\"}" })
+                .to_string();
+        assert_eq!(
+            decode_message(json.as_bytes(), Format::Auto).decoded,
+            Ok(Decoded::Heartbeat)
+        );
+        let none = serde_json::json!({ "bytes": null, "text": null }).to_string();
+        assert!(
+            decode_message(none.as_bytes(), Format::Auto)
+                .decoded
+                .is_err()
+        );
+    }
+
+    /// Both decoders read an XML Schema boolean the same way (`true` or
+    /// `1`), so equal-timestamp copies from the two topics cannot disagree.
+    #[test]
+    fn json_and_xml_read_the_same_booleans() {
+        for (text, expected) in [
+            ("true", true),
+            ("1", true),
+            ("TRUE", true),
+            ("false", false),
+            ("0", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                flag(Some(&Value::String(text.to_owned()))),
+                expected,
+                "{text:?}"
+            );
+        }
+        assert!(flag(Some(&serde_json::json!(1))));
+        assert!(!flag(Some(&serde_json::json!(0))));
+        // The same cancelled location in both renderings.
+        let xml = r#"<Pport xmlns="http://www.thalesgroup.com/rtti/PushPort/v18" ts="2099-01-01T09:01:00Z"><uR>
+            <schedule rid="209901018799001" uid="Z99001" ssd="2099-01-01" deleted="1"><IP tpl="YORK" wtd="09:31" can="1"/></schedule></uR></Pport>"#;
+        let json = serde_json::json!({ "bytes": serde_json::json!({
+            "ts": "2099-01-01T09:01:00Z",
+            "uR": { "schedule": { "rid": "209901018799001", "uid": "Z99001", "ssd": "2099-01-01", "deleted": "1",
+                    "IP": { "tpl": "YORK", "wtd": "09:31", "can": "1" } } } }).to_string() }).to_string();
+        assert_eq!(
+            batch_of(decode_message(xml.as_bytes(), Format::Auto).decoded),
+            batch_of(decode_message(json.as_bytes(), Format::Auto).decoded)
+        );
+    }
+
+    #[test]
+    fn the_pport_version_is_read_from_xml() {
+        let message = decode_message(&xml_fixture("real-ts-envelope.json"), Format::Auto);
+        assert_eq!(message.meta.version.as_deref(), Some("18.0"));
     }
 }

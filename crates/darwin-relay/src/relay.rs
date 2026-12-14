@@ -62,9 +62,16 @@ use crate::pushport::{self, Decoded, Format};
 pub(crate) struct Formats(HashMap<String, Format>);
 
 impl Formats {
-    /// Sets `topic`'s format, returning the one it replaced.
-    pub(crate) fn set(&mut self, topic: &str, format: Format) -> Option<Format> {
-        self.0.insert(topic.to_owned(), format)
+    /// Sets `topic`'s format unless it already has one (the first entry
+    /// for a topic stands). Returns whether it was set.
+    pub(crate) fn set(&mut self, topic: &str, format: Format) -> bool {
+        match self.0.entry(topic.to_owned()) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(format);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
     }
 
     pub(crate) fn get(&self, topic: &str) -> Format {
@@ -187,6 +194,9 @@ impl Accumulator {
         let message = pushport::decode_message(&record.payload, formats.get(&record.topic));
         if let Some(sequence) = message.meta.sequence {
             metrics::sequence(&record.topic, sequence);
+        }
+        if let Some(version) = &message.meta.version {
+            metrics::pport_version(&record.topic, version);
         }
         for (element, n) in &message.meta.skipped {
             metrics::xml_skipped(&record.topic, element, *n);
@@ -789,6 +799,67 @@ mod tests {
                 "{series} missing from {rendered}"
             );
         }
+    }
+
+    /// The old topic delivers a JSON update and the new one the same update
+    /// as XML (different Darwin times for the same locations), in either
+    /// order: the batch holds the same rows, the newest per key.
+    #[tokio::test]
+    async fn json_on_one_topic_and_xml_on_the_other_give_the_same_final_rows() {
+        let at = |s: &str| format!("2026-12-14T09:{s}+00:00");
+        let json_update = |ts: &str, platform: &str, et: &str| {
+            let doc = serde_json::json!({ "ts": at(ts), "version": "18.0", "uR": { "TS": {
+                "rid": "202612148918459", "uid": "Y18459", "ssd": "2026-12-14",
+                "Location": { "tpl": "QUENBRO", "wtd": "09:07", "dep": { "et": et, "src": "Darwin" },
+                              "plat": { "": platform, "conf": "true" } } } } });
+            serde_json::json!({ "bytes": doc.to_string() })
+                .to_string()
+                .into_bytes()
+        };
+        let xml_update = |ts: &str, platform: &str, et: &str| {
+            use base64::Engine as _;
+            let xml = format!(
+                "<Pport xmlns=\"http://www.thalesgroup.com/rtti/PushPort/v18\" \
+                 xmlns:fc=\"http://www.thalesgroup.com/rtti/PushPort/Forecasts/v4\" ts=\"{}\">\
+                 <uR><TS rid=\"202612148918459\" uid=\"Y18459\" ssd=\"2026-12-14\">\
+                 <fc:Location tpl=\"QUENBRO\" wtd=\"09:07\"><fc:dep et=\"{et}\" src=\"Darwin\"/>\
+                 <fc:plat conf=\"true\">{platform}</fc:plat></fc:Location></TS></uR></Pport>",
+                at(ts)
+            );
+            serde_json::json!({ "type": "json", "data": {
+                "bytes": base64::engine::general_purpose::STANDARD.encode(xml) } })
+            .to_string()
+            .into_bytes()
+        };
+        let mut formats = Formats::default();
+        formats.set("old", Format::Json);
+        formats.set("new", Format::JmsJsonXml);
+        // Newer update on the XML topic, an older one on the JSON topic.
+        let order_a = vec![
+            on("old", record(1, json_update("16:00", "2", "16"))),
+            on("new", record(1, xml_update("17:00", "3", "18"))),
+        ];
+        let order_b = vec![order_a[1].clone(), order_a[0].clone()];
+        let (_, a) = relay_with(order_a, &formats).await;
+        let (_, b) = relay_with(order_b, &formats).await;
+        assert_eq!(a.published[0].1, b.published[0].1, "order changed the rows");
+        let call = &a.published[0].1.status_calls[0];
+        assert_eq!(
+            call.platform.as_ref().unwrap().number,
+            "3",
+            "the newer update wins"
+        );
+        assert_eq!(call.departure.as_ref().unwrap().et.as_deref(), Some("18"));
+        // And the same update on both topics, whichever format: one set of rows.
+        let (_, same) = relay_with(
+            vec![
+                on("old", record(2, json_update("17:00", "3", "18"))),
+                on("new", record(2, xml_update("17:00", "3", "18"))),
+            ],
+            &formats,
+        )
+        .await;
+        assert_eq!(same.published[0].1, a.published[0].1);
     }
 
     #[test]

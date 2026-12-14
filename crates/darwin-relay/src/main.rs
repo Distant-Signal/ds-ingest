@@ -60,11 +60,12 @@ async fn run() -> anyhow::Result<()> {
     }
     // The topics to read: `DARWIN_TOPICS`, else the one `KAFKA_TOPIC`.
     let topics = config.topics()?;
-    let formats = config.formats()?;
+    let (formats, format_errors) = config.formats();
     if config.metrics.metrics_enabled {
         ds_runtime::metrics::install(config.metrics_port)?;
         metrics::register(&topics);
     }
+    report_format_errors(&format_errors);
     // One INFO line per interval: alive, items done, idle time (docs/ingest-heartbeat.md).
     let _heartbeat = heartbeat::spawn(config.heartbeat.interval());
 
@@ -159,6 +160,20 @@ async fn run() -> anyhow::Result<()> {
         .shutdown(producer_task, Duration::from_secs(10))
         .await;
     result
+}
+
+/// A bad optional `DARWIN_TOPIC_FORMATS` entry is logged and counted, never
+/// fatal (a Recreate rollout of one replica would be an outage); see
+/// `Config::formats`.
+fn report_format_errors(errors: &[config::ConfigError]) {
+    for error in errors {
+        tracing::error!(
+            kind = error.kind,
+            entry = %error.entry,
+            "darwin-relay: ignoring a bad DARWIN_TOPIC_FORMATS entry; that topic reads either format (auto)"
+        );
+        metrics::config_error(error.kind);
+    }
 }
 
 async fn shutdown_signal() {

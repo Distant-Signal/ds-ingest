@@ -221,8 +221,8 @@ none is written in the code beyond what the Secret says.
 | Env | Default | Meaning |
 |---|---|---|
 | `KAFKA_TOPIC` | (required, the Secret's `kafka-topic`) | the topic read when `DARWIN_TOPICS` is unset or empty |
-| `DARWIN_TOPICS` | unset | comma-separated topics to read; when it names any it **replaces** `KAFKA_TOPIC`. Names are trimmed, repeats dropped; letters, digits, `.`, `_`, `-` only (a `^` prefix would be a regex subscription and is refused), at most 8 |
-| `DARWIN_TOPIC_FORMATS` | unset (`auto` for every topic) | comma-separated `topic=format`: `auto` (JSON or XML, from the first bytes), `json` (the JSON rendering; XML is skipped and counted `xml`) or `jms-json-xml` (the JMS envelope with base64 XML; a JSON document is refused). A topic not read, an unknown format or a repeat is refused at start |
+| `DARWIN_TOPICS` | unset | comma-separated topics to read; when it names any it **replaces** `KAFKA_TOPIC`. Names are trimmed, repeats dropped; letters, digits, `.`, `_`, `-` only (a `^` prefix would be a regex subscription and is refused), at most 8. An illegal name **does** stop the relay starting: unlike a formats entry it changes what is read (a typo would subscribe to nothing, or to a regex), so failing loudly at the deploy is right |
+| `DARWIN_TOPIC_FORMATS` | unset (`auto` for every topic) | comma-separated `topic=format`: `auto` (JSON or XML, from the first bytes), `json` (the JSON rendering; XML is skipped and counted `xml`) or `jms-json-xml` (the JMS envelope with base64 XML; a JSON document is refused). A bad entry (no `=`, a topic not read, an unknown format, a repeat) is **ignored, not fatal**: logged at ERROR once at start, counted in `config_errors_total{kind}` (`malformed_entry`, `unknown_topic`, `unknown_format`, `duplicate_topic`), and that topic stays `auto` (the first entry for a topic stands). The relay is one replica rolled with `Recreate`, so refusing to start on a typo in an optional setting would be a full outage, and the rollback below (unset `DARWIN_TOPICS`) leaves a formats entry naming a topic no longer read |
 | `KAFKA_AUTO_OFFSET_RESET` | `latest` in the relay, **`earliest` in the chart** | unchanged; one value for every topic with no committed offset for the group (see below: a new topic replays its retention under `earliest`) |
 
 Modes, all with the same Secret, group and credentials:
@@ -306,7 +306,7 @@ that is not a `Pport` in the core namespace is not a Push Port document):
 | `association` (`tiploc category isCancelled isDeleted`, `main`, `assoc`) | NP, JJ, VV, LK only; both sides needed |
 | `deactivated` (`rid`) | deactivation |
 | `wet`, `atClass`, `src`, `length`, `falseDest`, `LateReason` | read past: the shared row model (ds-core) has no field for them |
-| `alarm`, `trainAlert`, `trainOrder`, `tsTimeOnly`, `formationLoading`, `scheduleFormations`, `OW`, `trackingID`, `FailureResp`, `serviceLoading` | skipped, counted `xml_elements_skipped_total{element}` by name |
+| `alarm`, `trainAlert`, `trainOrder`, `tsTimeOnly`, `formationLoading`, `scheduleFormations`, `OW`, `trackingID`, `FailureResp`, `serviceLoading`; and a Location's own `LateReason`, `uncertainty`, `affectedBy` | skipped, counted `xml_elements_skipped_total{element}` by name |
 | any other child of the update, or of a `TS`, `Location`, `schedule` or `association` | skipped, counted as `element="other"` (the name is not a label: it is the sender's) |
 | element in a non-Push-Port namespace | skipped as `other`, even if it is named `Location` |
 
@@ -315,6 +315,19 @@ before it is decoded), nesting at 32, a `DOCTYPE` is refused, and the reader
 is streaming (the rows being built plus a small stack are all that is held).
 `LateReason` sampling (`DARWIN_LATE_REASON_SAMPLING`) reads the JSON
 rendering only.
+
+**Envelope details.** A leading UTF-8 byte order mark (on the value, or on
+the decoded payload) is ignored. A text message (`messageType` `text`) has
+`bytes` null and its payload in `text`: that is read in `bytes`' place, and
+whether it is XML, JSON text or base64 is decided from its content, as for
+`bytes`. A `bytes` that is neither a string nor null is an error. JSON and
+XML read an XML Schema boolean the same way (`true` or `1`, any case), so
+copies at equal times cannot disagree on a flag. In XML text, the five
+predefined entities and character references are resolved (`1&amp;2` is
+`1&2`, `1&#65;` is `1A`); any other entity is an error.
+`pport_version_info{topic,version}` shows the `Pport` version of XML
+documents read (digits and dots only, at most 8 characters, from the
+sender); the JSON path does not report it.
 
 **Sequence gaps.** The envelope's `PushPortSequence` counts up by one per
 message at the source. Per topic, in the order read:

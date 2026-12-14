@@ -53,7 +53,10 @@ const SCHEDULE_LOCATIONS: [&str; 7] = ["OR", "OPOR", "IP", "OPIP", "PP", "DT", "
 /// Update children that are known and not kept, counted by name. Anything
 /// else is counted as `other` (a label from the sender's input must not
 /// become a metric label).
-const KNOWN_SKIPPED: [&str; 10] = [
+const KNOWN_SKIPPED: [&str; 13] = [
+    "LateReason",
+    "uncertainty",
+    "affectedBy",
     "alarm",
     "trainAlert",
     "trainOrder",
@@ -250,6 +253,8 @@ pub(crate) struct XmlParsed {
     pub batch: Batch,
     /// Whether the document had a `uR` or `sR` (else it is a heartbeat).
     pub saw_update: bool,
+    /// The root's `version` attribute (`18.0`), when it has one.
+    pub version: Option<String>,
     /// Elements skipped, by name (`alarm`, ..., `other`), with counts.
     pub skipped: BTreeMap<&'static str, u64>,
 }
@@ -260,6 +265,7 @@ struct Parser {
     text: String,
     batch: Batch,
     saw_update: bool,
+    version: Option<String>,
     skipped: BTreeMap<&'static str, u64>,
 }
 
@@ -438,6 +444,10 @@ impl Parser {
             }
             // Read past: the shared model has no field for them.
             "length" | "falseDest" => {}
+            // Counted by name (a Location-level reason or uncertainty).
+            "LateReason" | "uncertainty" | "affectedBy" => {
+                count_skipped(&mut self.skipped, local);
+            }
             _ => count_skipped(&mut self.skipped, local),
         }
         Frame::Quiet
@@ -578,6 +588,26 @@ pub(crate) fn parse_xml(
                     p.push_text(&text);
                 }
             }
+            Xml::GeneralRef(reference) => {
+                if let Some(p) = parser.as_mut().filter(|p| p.captures_text()) {
+                    // A character reference (`&#65;`) or one of the five
+                    // predefined entities; any other (custom) entity is an
+                    // error, never expanded.
+                    if let Some(c) = reference
+                        .resolve_char_ref()
+                        .map_err(|e| DecodeError::Xml(e.to_string()))?
+                    {
+                        p.push_text(c.encode_utf8(&mut [0; 4]));
+                    } else {
+                        let name = reference
+                            .decode()
+                            .map_err(|e| DecodeError::Xml(e.to_string()))?;
+                        let resolved = quick_xml::escape::resolve_predefined_entity(&name)
+                            .ok_or_else(|| DecodeError::Xml(format!("unknown entity &{name};")))?;
+                        p.push_text(resolved);
+                    }
+                }
+            }
             Xml::DocType(_) => return Err(DecodeError::Xml("a DOCTYPE is not allowed".into())),
             Xml::Eof => {
                 return match parser {
@@ -585,7 +615,7 @@ pub(crate) fn parse_xml(
                     Some(_) => Err(DecodeError::Xml("the document is truncated".into())),
                 };
             }
-            Xml::Comment(_) | Xml::Decl(_) | Xml::PI(_) | Xml::GeneralRef(_) => {}
+            Xml::Comment(_) | Xml::Decl(_) | Xml::PI(_) => {}
         }
         // The root has closed: the document is read.
         if parser.as_ref().is_some_and(|p| p.stack.is_empty()) {
@@ -603,6 +633,7 @@ pub(crate) fn parse_xml(
     Ok(XmlParsed {
         batch: p.batch,
         saw_update: p.saw_update,
+        version: p.version,
         skipped: p.skipped,
     })
 }
@@ -639,6 +670,7 @@ fn open_element(
             text: String::new(),
             batch: Batch::default(),
             saw_update: false,
+            version: attrs.get("version"),
             skipped: BTreeMap::new(),
         });
         return Ok(());
@@ -980,11 +1012,15 @@ mod tests {
             parse_xml(mismatched.as_bytes(), None),
             Err(DecodeError::Xml(_))
         ));
-        // Not UTF-8 text in a captured field.
-        let mut bad = pport("fc", "<uR><TS rid=\"202612148918459\" uid=\"Y18459\" ssd=\"2026-12-14\"><fc:Location tpl=\"A\"><fc:plat>").into_bytes();
+        // Not UTF-8 in a captured field is an error, not a lossy read.
+        let mut bad = pport(
+            "fc",
+            "<uR><TS rid=\"202612148918459\" uid=\"Y18459\" ssd=\"2026-12-14\"><fc:Location tpl=\"A\"><fc:plat>",
+        )
+        .into_bytes();
         bad.extend_from_slice(&[0xff, 0xfe]);
         bad.extend_from_slice(b"</fc:plat></fc:Location></TS></uR></Pport>");
-        let _ = parse_xml(&bad, None);
+        assert!(parse_xml(&bad, None).is_err());
     }
 
     #[test]
@@ -1001,15 +1037,49 @@ mod tests {
         ));
     }
 
+    /// Character references and the five predefined entities are resolved
+    /// in text; a custom entity is an error and a DOCTYPE is refused.
     #[test]
-    fn entities_in_text_do_not_expand_beyond_the_predefined_ones() {
+    fn references_in_text_are_resolved_and_custom_entities_refused() {
+        let plat = |text: &str| {
+            let xml = pport(
+                "fc",
+                &format!(
+                    "<uR><TS rid=\"202612148918459\" uid=\"Y18459\" ssd=\"2026-12-14\">\
+                     <fc:Location tpl=\"A\"><fc:plat>{text}</fc:plat></fc:Location></TS></uR>"
+                ),
+            );
+            parse_xml(xml.as_bytes(), None)
+                .map(|p| p.batch.status_calls[0].platform.clone().map(|pl| pl.number))
+        };
+        assert_eq!(plat("1&amp;2"), Ok(Some("1&2".to_owned())));
+        assert_eq!(plat("1&#65;"), Ok(Some("1A".to_owned())));
+        assert_eq!(plat("1&#x42;"), Ok(Some("1B".to_owned())));
+        assert_eq!(plat("&lt;&gt;&quot;&apos;"), Ok(Some("<>\"'".to_owned())));
+        assert!(matches!(plat("1&custom;"), Err(DecodeError::Xml(_))));
+        assert!(plat("1&#xZZ;").is_err());
+    }
+
+    /// Location-level reasons and uncertainty are counted by name, not as
+    /// `other`.
+    #[test]
+    fn location_level_reasons_are_counted_by_name() {
         let xml = pport(
             "fc",
             "<uR><TS rid=\"202612148918459\" uid=\"Y18459\" ssd=\"2026-12-14\">\
-             <fc:Location tpl=\"A\"><fc:plat>1&amp;2</fc:plat></fc:Location></TS></uR>",
+             <fc:Location tpl=\"A\"><fc:LateReason>501</fc:LateReason>\
+             <fc:uncertainty status=\"Delayed\"/><fc:affectedBy>x</fc:affectedBy></fc:Location></TS></uR>",
         );
-        // The reference is not part of a number: read as written without it.
-        let batch = parse(&xml).batch;
-        assert_eq!(batch.status_calls.len(), 1);
+        let parsed = parse(&xml);
+        let skipped: Vec<_> = parsed.skipped.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(
+            skipped,
+            vec![("LateReason", 1), ("affectedBy", 1), ("uncertainty", 1)]
+        );
+    }
+
+    #[test]
+    fn the_root_version_is_reported() {
+        assert_eq!(parse(&pport("fc", "")).version.as_deref(), Some("18.0"));
     }
 }
