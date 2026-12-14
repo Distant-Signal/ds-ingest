@@ -1,4 +1,5 @@
-//! The Kafka side: a librdkafka consumer on the Push Port JSON topic, in
+//! The Kafka side: a librdkafka consumer on the Push Port topic(s)
+//! (`DARWIN_TOPICS`, else `KAFKA_TOPIC`: one subscription, one group), in
 //! the same shape as movement-relay's (SASL, the RDM-issued group, manual
 //! offset store and commit, readiness from the partition assignment), plus
 //! a consumer-lag gauge from librdkafka's statistics.
@@ -73,14 +74,22 @@ fn is_offset_reset_log(fac: &str, message: &str) -> bool {
     fac == "OFFSET" && message.contains(": offset reset (")
 }
 
-/// The partitions in `committed` (an `OffsetFetch` answer) that have no
-/// committed offset, so `auto.offset.reset` decides where they start.
-fn partitions_without_committed_offset(committed: &TopicPartitionList) -> Vec<i32> {
+/// The topic a librdkafka offset log line is about: its message starts
+/// `<topic> [<partition>]: ...`.
+fn topic_of_offset_log(message: &str) -> Option<&str> {
+    message.split_once(" [").map(|(topic, _)| topic)
+}
+
+/// The `(topic, partition)`s in `committed` (an `OffsetFetch` answer) that
+/// have no committed offset, so `auto.offset.reset` decides where they
+/// start. A topic the group has never read (a newly added one) is wholly
+/// in this list.
+fn partitions_without_committed_offset(committed: &TopicPartitionList) -> Vec<(String, i32)> {
     committed
         .elements()
         .iter()
         .filter(|elem| elem.offset() == Offset::Invalid)
-        .map(rdkafka::topic_partition_list::TopicPartitionListElem::partition)
+        .map(|elem| (elem.topic().to_owned(), elem.partition()))
         .collect()
 }
 
@@ -97,6 +106,18 @@ impl RelayContext {
             Ok(committed) => {
                 let missing = partitions_without_committed_offset(&committed);
                 if !missing.is_empty() {
+                    let mut per_topic: std::collections::BTreeMap<&str, usize> =
+                        std::collections::BTreeMap::new();
+                    for (topic, _) in &missing {
+                        *per_topic.entry(topic).or_default() += 1;
+                    }
+                    for (topic, count) in per_topic {
+                        metrics::offset_resets(
+                            metrics::RESET_NO_COMMITTED_OFFSET,
+                            Some(topic),
+                            count,
+                        );
+                    }
                     tracing::error!(
                         partitions = ?missing,
                         auto_offset_reset = %self.auto_offset_reset,
@@ -104,7 +125,6 @@ impl RelayContext {
                          group; they start where auto.offset.reset says (with latest, everything \
                          before now is skipped)"
                     );
-                    metrics::offset_resets(metrics::RESET_NO_COMMITTED_OFFSET, missing.len());
                 }
             }
             Err(err) => {
@@ -119,12 +139,12 @@ impl ClientContext for RelayContext {
     fn stats(&self, statistics: Statistics) {
         watchdog::record_stats(&statistics);
         let mut total_lag: Option<i64> = None;
-        for topic in statistics.topics.values() {
+        for (name, topic) in &statistics.topics {
             for (partition, stats) in &topic.partitions {
                 // -1 is librdkafka's internal UA partition; a lag of -1 is
                 // "not known yet".
                 if *partition >= 0 && stats.consumer_lag >= 0 {
-                    metrics::set_consumer_lag(*partition, stats.consumer_lag);
+                    metrics::set_consumer_lag(name, *partition, stats.consumer_lag);
                     total_lag = Some(total_lag.unwrap_or(0).saturating_add(stats.consumer_lag));
                 }
             }
@@ -139,7 +159,11 @@ impl ClientContext for RelayContext {
     /// default does through `log`), counting offset resets on the way.
     fn log(&self, level: RDKafkaLogLevel, fac: &str, log_message: &str) {
         if is_offset_reset_log(fac, log_message) {
-            metrics::offset_resets(metrics::RESET_AFTER_ERROR, 1);
+            metrics::offset_resets(
+                metrics::RESET_AFTER_ERROR,
+                topic_of_offset_log(log_message),
+                1,
+            );
             tracing::error!(
                 target: "librdkafka",
                 auto_offset_reset = %self.auto_offset_reset,
@@ -248,10 +272,10 @@ pub(crate) fn client_config(config: &Config) -> anyhow::Result<ClientConfig> {
     Ok(client)
 }
 
-/// Subscribes a new consumer to the topic.
+/// Subscribes a new consumer to the topics.
 fn create_consumer(
     client: &ClientConfig,
-    topic: &str,
+    topics: &[String],
     auto_offset_reset: &str,
     ready: &health_http::ConnectionState,
 ) -> Result<StreamConsumer<RelayContext>, rdkafka::error::KafkaError> {
@@ -259,7 +283,7 @@ fn create_consumer(
         ready: ready.clone(),
         auto_offset_reset: auto_offset_reset.to_owned(),
     })?;
-    consumer.subscribe(&[topic])?;
+    consumer.subscribe(&topics.iter().map(String::as_str).collect::<Vec<_>>())?;
     Ok(consumer)
 }
 
@@ -281,7 +305,7 @@ pub(crate) struct KafkaSource {
     /// What a rebuild needs to create the consumer again: the same
     /// settings, so the same group and committed offsets.
     client: ClientConfig,
-    topic: String,
+    topics: Vec<String>,
     auto_offset_reset: String,
     ready: health_http::ConnectionState,
     commit_delay: Duration,
@@ -344,19 +368,15 @@ impl KafkaSource {
         rebuild: Arc<Notify>,
     ) -> anyhow::Result<Self> {
         let client = client_config(config)?;
-        let consumer = create_consumer(
-            &client,
-            &config.kafka_topic,
-            &config.kafka_auto_offset_reset,
-            &ready,
-        )?;
+        let topics = config.topics()?;
+        let consumer = create_consumer(&client, &topics, &config.kafka_auto_offset_reset, &ready)?;
         let commit_delay = Duration::from_secs(config.kafka_commit_delay_secs);
         Ok(Self {
             consumer: Some(consumer),
             progress,
             durable: DurableOffsets::new(commit_delay),
             client,
-            topic: config.kafka_topic.clone(),
+            topics,
             auto_offset_reset: config.kafka_auto_offset_reset.clone(),
             ready,
             commit_delay,
@@ -369,7 +389,7 @@ impl KafkaSource {
         if self.consumer.is_none() {
             self.consumer = Some(create_consumer(
                 &self.client,
-                &self.topic,
+                &self.topics,
                 &self.auto_offset_reset,
                 &self.ready,
             )?);
@@ -547,7 +567,7 @@ impl RecordSource for KafkaSource {
         };
         let message = message?;
         // Any record, a heartbeat too, is the feed being alive.
-        watchdog::note_record();
+        watchdog::note_record(message.topic());
         Ok(Some(Record {
             topic: message.topic().to_owned(),
             partition: message.partition(),
@@ -637,7 +657,36 @@ mod tests {
         committed
             .add_partition_offset("t", 2, Offset::Offset(0))
             .unwrap();
-        assert_eq!(partitions_without_committed_offset(&committed), vec![1]);
+        assert_eq!(
+            partitions_without_committed_offset(&committed),
+            vec![("t".to_owned(), 1)]
+        );
+    }
+
+    /// A topic the group has never read has no committed offset on any
+    /// partition, whatever the other topics have.
+    #[test]
+    fn a_newly_added_topic_is_reported_without_committed_offsets() {
+        let mut committed = TopicPartitionList::new();
+        committed
+            .add_partition_offset("old", 0, Offset::Offset(5))
+            .unwrap();
+        committed
+            .add_partition_offset("new", 0, Offset::Invalid)
+            .unwrap();
+        assert_eq!(
+            partitions_without_committed_offset(&committed),
+            vec![("new".to_owned(), 0)]
+        );
+    }
+
+    #[test]
+    fn the_topic_of_an_offset_reset_log_line_is_found() {
+        assert_eq!(
+            topic_of_offset_log("some-topic [0]: offset reset (at offset 1) to BEGINNING"),
+            Some("some-topic")
+        );
+        assert_eq!(topic_of_offset_log("no brackets"), None);
     }
 
     #[test]

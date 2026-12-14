@@ -155,6 +155,121 @@ async fn a_batch_is_applied_once_and_an_older_one_writes_nothing() {
     clear_future_freshness(&admin).await;
 }
 
+/// Two topics (`DARWIN_TOPICS`): the same Darwin message reaches the writer
+/// as entries with different keys (each topic's own offsets), possibly out
+/// of order, and an old topic's replay lands after the new topic's newer
+/// data. Every entry applies, none of it moves a row or the
+/// `darwin-pushport` freshness marker backwards, and an exact re-delivery of
+/// a key is absorbed by the dedup table.
+#[tokio::test]
+#[ignore = "requires a live database: DATABASE_URL=... cargo test -p ingest-writer --test \
+            darwin_handler -- --ignored --test-threads=1"]
+async fn the_same_messages_from_two_topics_in_any_order_change_nothing_backwards() {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set to run this test");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    let admin = admin_pool(&pool).await;
+    cleanup(&admin).await;
+    // Start from no marker, so what is read back is this test's own.
+    sqlx::query("DELETE FROM ingest_freshness WHERE source = 'darwin-pushport'")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let handler = WriterHandler::new(
+        pool.clone(),
+        Arc::new(registry()),
+        StreamSpec::by_stream(STREAM).expect("the darwin stream"),
+    );
+    let marker = || async {
+        sqlx::query_scalar::<_, DateTime<Utc>>(
+            "SELECT fetched_at FROM ingest_freshness WHERE source = 'darwin-pushport'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let platform = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT platform FROM darwin_calls WHERE rid = $1 AND tiploc = 'YORK'",
+        )
+        .bind(RID)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let message_ts = || async {
+        sqlx::query_scalar::<_, DateTime<Utc>>(
+            "SELECT message_ts FROM darwin_services WHERE rid = $1",
+        )
+        .bind(RID)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    // The new topic delivers the newest state first (platform 4 at +20).
+    let new_newest = entry(&format!("{nanos:x}-new:0@500-500"), &batch(ts(20), "4"));
+    assert!(matches!(
+        handler.handle(&new_newest).await,
+        Ok(Handled::Applied)
+    ));
+    let (stored, fresh) = (platform().await, marker().await);
+    assert_eq!(stored, "4");
+    assert_eq!(fresh, ts(20));
+
+    // The old topic then delivers the same message (equal time, another
+    // key): applied, and nothing changes.
+    let old_copy = entry(&format!("{nanos:x}-old:0@10-10"), &batch(ts(20), "4"));
+    assert!(matches!(
+        handler.handle(&old_copy).await,
+        Ok(Handled::Applied)
+    ));
+    // ... and an older message, as a replay of its last hour would: stale,
+    // so it writes no row and does not pull the marker back.
+    let old_replay = entry(&format!("{nanos:x}-old:0@3-9"), &batch(ts(5), "9"));
+    assert!(matches!(
+        handler.handle(&old_replay).await,
+        Ok(Handled::Applied)
+    ));
+    assert_eq!(platform().await, "4", "an older copy replaced a newer row");
+    assert_eq!(message_ts().await, ts(20));
+    assert_eq!(marker().await, ts(20), "the marker went backwards");
+
+    // A key already applied (the relay re-reading after a restart) is a
+    // duplicate.
+    assert!(matches!(
+        handler.handle(&old_replay).await,
+        Ok(Handled::Duplicate)
+    ));
+
+    // Then newer data on the old topic moves both forward.
+    let old_newer = entry(&format!("{nanos:x}-old:0@11-11"), &batch(ts(40), "6"));
+    assert!(matches!(
+        handler.handle(&old_newer).await,
+        Ok(Handled::Applied)
+    ));
+    assert_eq!(platform().await, "6");
+    assert_eq!(marker().await, ts(40));
+    // And the new topic's older state arriving afterwards changes neither.
+    let new_late = entry(&format!("{nanos:x}-new:0@501-501"), &batch(ts(30), "7"));
+    assert!(matches!(
+        handler.handle(&new_late).await,
+        Ok(Handled::Applied)
+    ));
+    assert_eq!(platform().await, "6");
+    assert_eq!(marker().await, ts(40));
+
+    cleanup(&admin).await;
+    clear_future_freshness(&admin).await;
+}
+
 /// A batch stamped a day ahead: the freshness marker is clamped to the
 /// writer's `now() + 2 min` (D13), not left a day ahead where `GREATEST`
 /// would keep it and silence the staleness alert; a marker a skewed message left

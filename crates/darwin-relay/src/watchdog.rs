@@ -19,8 +19,17 @@
 //! only logged. The decision ([`Params::decide`]) and the episode
 //! bookkeeping ([`Tracker`]) take the time as an argument, so tests use a
 //! fake clock.
+//!
+//! **Per topic.** With several topics (`DARWIN_TOPICS`) each has its own
+//! silence clock, episodes, log lines and metrics (`topic` label), so one
+//! quiet topic is seen as that and not hidden by a busy one. The consumer
+//! is one client for all of them, so a rebuild is only asked for when
+//! **every** topic is stalled at once: a wedged client silences them all,
+//! while one topic that RDM stopped producing would otherwise have the
+//! healthy topic's consumer rebuilt every interval for nothing. With one
+//! topic this is the rule as it always was.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -207,7 +216,14 @@ impl Tracker {
         }
     }
 
-    pub(crate) fn tick(&mut self, now: DateTime<Utc>, last_record: DateTime<Utc>) -> Vec<Event> {
+    /// One look at the topic. `rebuild_allowed` is false when the caller
+    /// wants no rebuild for this tick (another topic is still delivering).
+    pub(crate) fn tick(
+        &mut self,
+        now: DateTime<Utc>,
+        last_record: DateTime<Utc>,
+        rebuild_allowed: bool,
+    ) -> Vec<Event> {
         let silence = to_std(now - last_record);
         let mut events = Vec::new();
         if let Some(episode) = &self.episode
@@ -261,6 +277,7 @@ impl Tracker {
             }
         }
         if verdict.rebuild
+            && rebuild_allowed
             && let Some(episode) = &mut self.episode
         {
             episode.rebuilt_at = Some(now);
@@ -272,16 +289,28 @@ impl Tracker {
     }
 }
 
-/// Unix milliseconds of the newest record of any kind.
-static LAST_RECORD_MS: AtomicI64 = AtomicI64::new(0);
+/// Unix milliseconds of the newest record of any kind, per topic.
+static LAST_RECORD_MS: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
 
-/// A record of any kind (heartbeats included) arrived.
-pub(crate) fn note_record() {
-    LAST_RECORD_MS.store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+/// A record of any kind (heartbeats included) arrived on `topic`.
+pub(crate) fn note_record(topic: &str) {
+    LAST_RECORD_MS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(topic.to_owned(), Utc::now().timestamp_millis());
 }
 
-fn last_record() -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(LAST_RECORD_MS.load(Ordering::Relaxed)).unwrap_or_else(Utc::now)
+/// The newest record's time on `topic`; now when it has had none (the
+/// watchdog notes every topic when it starts).
+fn last_record(topic: &str) -> DateTime<Utc> {
+    let ms = LAST_RECORD_MS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|map| map.get(topic).copied());
+    ms.and_then(DateTime::from_timestamp_millis)
+        .unwrap_or_else(Utc::now)
 }
 
 /// The consumer's state as librdkafka last reported it (every 30 s), for
@@ -366,15 +395,23 @@ fn stats_text() -> String {
     }
 }
 
-/// Starts the watchdog when its mode is not `off`; `rebuild` is signalled
-/// to ask [`crate::kafka::KafkaSource`] for a new consumer.
-pub(crate) fn spawn(params: Params, rebuild: Arc<Notify>) -> Option<tokio::task::JoinHandle<()>> {
+/// Starts the watchdog when its mode is not `off`, watching each of
+/// `topics`; `rebuild` is signalled to ask [`crate::kafka::KafkaSource`] for
+/// a new consumer.
+pub(crate) fn spawn(
+    params: Params,
+    topics: Vec<String>,
+    rebuild: Arc<Notify>,
+) -> Option<tokio::task::JoinHandle<()>> {
     if params.mode == Mode::Off {
         return None;
     }
-    note_record();
+    for topic in &topics {
+        note_record(topic);
+    }
     tracing::info!(
         mode = ?params.mode,
+        topics = ?topics,
         stall_minutes = params.stall.as_secs() / 60,
         quiet = ?params.quiet,
         quiet_limit_minutes = params.quiet_limit.as_secs() / 60,
@@ -382,30 +419,43 @@ pub(crate) fn spawn(params: Params, rebuild: Arc<Notify>) -> Option<tokio::task:
         "darwin-relay: stall watchdog on"
     );
     Some(tokio::spawn(async move {
-        let mut tracker = Tracker::new(params);
+        let mut trackers: Vec<(String, Tracker)> = topics
+            .into_iter()
+            .map(|topic| (topic, Tracker::new(params)))
+            .collect();
         let mut interval = tokio::time::interval(TICK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            let (now, last) = (Utc::now(), last_record());
-            metrics::set_silence(to_std(now - last));
-            for event in tracker.tick(now, last) {
-                apply(&event, &params, last, &rebuild);
+            let now = Utc::now();
+            let lasts: Vec<DateTime<Utc>> = trackers
+                .iter()
+                .map(|(topic, _)| last_record(topic))
+                .collect();
+            let rebuild_allowed = lasts
+                .iter()
+                .all(|last| params.decide(to_std(now - *last), now, None).stalled);
+            for ((topic, tracker), last) in trackers.iter_mut().zip(lasts) {
+                metrics::set_silence(topic, to_std(now - last));
+                for event in tracker.tick(now, last, rebuild_allowed) {
+                    apply(&event, &params, topic, last, &rebuild);
+                }
             }
         }
     }))
 }
 
-fn apply(event: &Event, params: &Params, last: DateTime<Utc>, rebuild: &Notify) {
+fn apply(event: &Event, params: &Params, topic: &str, last: DateTime<Utc>, rebuild: &Notify) {
     match event {
         Event::Stalled {
             silence,
             limit,
             in_quiet_window,
         } => {
-            metrics::stall("observe");
-            metrics::set_stalled(true);
+            metrics::stall("observe", topic);
+            metrics::set_stalled(topic, true);
             tracing::warn!(
+                topic,
                 mode = ?params.mode,
                 silent_minutes = silence.as_secs() / 60,
                 limit_minutes = limit.as_secs() / 60,
@@ -418,8 +468,9 @@ fn apply(event: &Event, params: &Params, last: DateTime<Utc>, rebuild: &Notify) 
             );
         }
         Event::Rebuild { silence } => {
-            metrics::stall("rebuild");
+            metrics::stall("rebuild", topic);
             tracing::warn!(
+                topic,
                 silent_minutes = silence.as_secs() / 60,
                 librdkafka = %stats_text(),
                 "darwin-relay: stalled; rebuilding the Kafka consumer (same group, resumes \
@@ -429,6 +480,7 @@ fn apply(event: &Event, params: &Params, last: DateTime<Utc>, rebuild: &Notify) 
         }
         Event::StillStalled { silence } => {
             tracing::warn!(
+                topic,
                 silent_minutes = silence.as_secs() / 60,
                 last_record_at = %last.to_rfc3339(),
                 librdkafka = %stats_text(),
@@ -436,8 +488,9 @@ fn apply(event: &Event, params: &Params, last: DateTime<Utc>, rebuild: &Notify) 
             );
         }
         Event::Unrecovered => {
-            metrics::stall_unrecovered("rebuild");
+            metrics::stall_unrecovered("rebuild", topic);
             tracing::warn!(
+                topic,
                 window_minutes = RECOVERY_WINDOW.as_secs() / 60,
                 librdkafka = %stats_text(),
                 "darwin-relay: no record within the recovery window of the consumer rebuild"
@@ -448,11 +501,12 @@ fn apply(event: &Event, params: &Params, last: DateTime<Utc>, rebuild: &Notify) 
             stalled_for,
             after_rebuild,
         } => {
-            metrics::set_stalled(false);
+            metrics::set_stalled(topic, false);
             if let Some(action) = recovered {
-                metrics::stall_recovered(action);
+                metrics::stall_recovered(action, topic);
             }
             tracing::info!(
+                topic,
                 stalled_minutes = stalled_for.as_secs() / 60,
                 recovered_after = ?recovered,
                 seconds_after_rebuild = ?after_rebuild.map(|d| d.as_secs()),
@@ -550,22 +604,22 @@ mod tests {
     fn rebuild_once_per_interval() {
         let mut t = Tracker::new(params(Mode::Rebuild));
         let last = at(10, 0);
-        assert_eq!(t.tick(at(10, 15), last), vec![]);
-        let events = t.tick(at(10, 21), last);
+        assert_eq!(t.tick(at(10, 15), last, true), vec![]);
+        let events = t.tick(at(10, 21), last, true);
         assert!(matches!(events[0], Event::Stalled { .. }));
         assert!(matches!(events[1], Event::Rebuild { .. }));
         assert_eq!(events.len(), 2);
         // Within the recovery window: nothing.
-        assert_eq!(t.tick(at(10, 25), last), vec![]);
+        assert_eq!(t.tick(at(10, 25), last, true), vec![]);
         // Past it: reported once.
-        assert_eq!(t.tick(at(10, 27), last), vec![Event::Unrecovered]);
-        assert_eq!(t.tick(at(10, 28), last), vec![]);
+        assert_eq!(t.tick(at(10, 27), last, true), vec![Event::Unrecovered]);
+        assert_eq!(t.tick(at(10, 28), last, true), vec![]);
         // 10:31 is the 10-minute report; the next rebuild is at 11:21.
         assert!(matches!(
-            t.tick(at(10, 31), last)[..],
+            t.tick(at(10, 31), last, true)[..],
             [Event::StillStalled { .. }]
         ));
-        let events = t.tick(at(11, 21), last);
+        let events = t.tick(at(11, 21), last, true);
         assert!(events.iter().any(|e| matches!(e, Event::Rebuild { .. })));
         assert_eq!(
             events
@@ -580,10 +634,10 @@ mod tests {
     fn observe_logs_one_episode_and_notes_that_upstream_resumed() {
         let mut t = Tracker::new(params(Mode::Observe));
         let last = at(10, 0);
-        let events = t.tick(at(10, 21), last);
+        let events = t.tick(at(10, 21), last, true);
         assert_eq!(events.len(), 1);
-        assert_eq!(t.tick(at(10, 22), last), vec![]);
-        let events = t.tick(at(10, 40), at(10, 35));
+        assert_eq!(t.tick(at(10, 22), last, true), vec![]);
+        let events = t.tick(at(10, 40), at(10, 35), true);
         assert_eq!(
             events,
             vec![Event::Ended {
@@ -594,7 +648,7 @@ mod tests {
         );
         // A fresh stall is a new episode.
         assert!(matches!(
-            t.tick(at(11, 0), at(10, 35))[..],
+            t.tick(at(11, 0), at(10, 35), true)[..],
             [Event::Stalled { .. }]
         ));
     }
@@ -603,8 +657,8 @@ mod tests {
     fn recovery_after_a_rebuild_is_counted_only_within_the_window() {
         let mut t = Tracker::new(params(Mode::Rebuild));
         let last = at(10, 0);
-        t.tick(at(10, 21), last);
-        let events = t.tick(at(10, 24), at(10, 23));
+        t.tick(at(10, 21), last, true);
+        let events = t.tick(at(10, 24), at(10, 23), true);
         assert_eq!(
             events,
             vec![Event::Ended {
@@ -615,8 +669,8 @@ mod tests {
         );
 
         let mut t = Tracker::new(params(Mode::Rebuild));
-        t.tick(at(10, 21), last);
-        let events = t.tick(at(10, 40), at(10, 36));
+        t.tick(at(10, 21), last, true);
+        let events = t.tick(at(10, 40), at(10, 36), true);
         assert!(matches!(
             events[..],
             [Event::Ended {
@@ -630,9 +684,9 @@ mod tests {
     #[test]
     fn no_rebuild_inside_the_quiet_window() {
         let mut t = Tracker::new(params(Mode::Rebuild));
-        assert_eq!(t.tick(at(2, 50), at(2, 11)), vec![]);
+        assert_eq!(t.tick(at(2, 50), at(2, 11), true), vec![]);
         // At 03:00 the normal limit applies and 49 minutes is a stall.
-        let events = t.tick(at(3, 0), at(2, 11));
+        let events = t.tick(at(3, 0), at(2, 11), true);
         assert!(matches!(events[0], Event::Stalled { .. }));
         assert!(matches!(events[1], Event::Rebuild { .. }));
     }
@@ -696,5 +750,40 @@ mod tests {
         assert_eq!(parts, vec![(0, 100), (1, 90)]);
         assert_eq!(summary.partitions[0].hi_offset, 120);
         assert_eq!(summary.partitions[0].consumer_lag, 20);
+    }
+
+    /// With two topics each has its own clock, and a rebuild is asked for
+    /// only when none is delivering: the live topic's records keep a dead
+    /// one from having the consumer rebuilt every interval.
+    #[test]
+    fn a_quiet_topic_alone_is_observed_but_never_rebuilt() {
+        let mut quiet = Tracker::new(params(Mode::Rebuild));
+        let mut live = Tracker::new(params(Mode::Rebuild));
+        let (quiet_last, live_last) = (at(10, 0), at(10, 20));
+        // 10:21: the quiet topic has been silent 21 minutes, the other 1.
+        let events = quiet.tick(at(10, 21), quiet_last, false);
+        assert!(matches!(events[..], [Event::Stalled { .. }]), "{events:?}");
+        assert_eq!(live.tick(at(10, 21), live_last, false), vec![]);
+        // Hours on, still observed (reports) and never rebuilt.
+        let later = quiet.tick(at(12, 21), quiet_last, false);
+        assert!(
+            later.iter().all(|e| !matches!(e, Event::Rebuild { .. })),
+            "{later:?}"
+        );
+        // Once every topic is stalled the rebuild is allowed.
+        let both = quiet.tick(at(12, 22), quiet_last, true);
+        assert!(
+            both.iter().any(|e| matches!(e, Event::Rebuild { .. })),
+            "{both:?}"
+        );
+    }
+
+    /// Each topic's clock is its own.
+    #[test]
+    fn records_are_noted_per_topic() {
+        note_record("wd-a");
+        std::thread::sleep(Duration::from_millis(20));
+        note_record("wd-b");
+        assert!(last_record("wd-b") > last_record("wd-a"));
     }
 }

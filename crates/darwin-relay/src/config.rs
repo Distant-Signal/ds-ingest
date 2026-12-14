@@ -18,9 +18,17 @@ pub(crate) struct Config {
     /// `kafka-bootstrap-server`).
     #[arg(long, env)]
     pub kafka_brokers: String,
-    /// The Push Port JSON topic (secret key `kafka-topic`).
+    /// The Push Port JSON topic (secret key `kafka-topic`): the topic read
+    /// when `DARWIN_TOPICS` is not set.
     #[arg(long, env)]
     pub kafka_topic: String,
+    /// The topics to read, comma-separated (`DARWIN_TOPICS`): one
+    /// subscription in the one consumer group. Unset or empty means just
+    /// `KAFKA_TOPIC`, exactly as before. When set it replaces `KAFKA_TOPIC`
+    /// (so a list without it reads the new topic only); list both to read
+    /// both. See [`Config::topics`] and docs/darwin-pushport.md.
+    #[arg(long, env, value_delimiter = ',')]
+    pub darwin_topics: Vec<String>,
     /// The RDM-issued consumer group (secret key `consumer-group`).
     #[arg(long, env)]
     pub kafka_consumer_group: String,
@@ -140,7 +148,51 @@ pub(crate) struct Config {
     pub metrics_port: u16,
 }
 
+/// The most topics one relay subscribes to.
+const MAX_TOPICS: usize = 8;
+
+/// Kafka's legal topic characters, and its length limit. A name starting
+/// with `^` is a regex subscription to librdkafka, which this is not.
+fn valid_topic(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 249
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 impl Config {
+    /// The topics to subscribe to: `DARWIN_TOPICS` (trimmed, empty items
+    /// dropped, repeats removed, order kept) when it names any, else
+    /// `KAFKA_TOPIC` as given. Refuses an illegal name (a typo that would
+    /// otherwise subscribe to nothing, or to a regex) and more than
+    /// [`MAX_TOPICS`].
+    pub(crate) fn topics(&self) -> anyhow::Result<Vec<String>> {
+        let mut topics: Vec<String> = Vec::new();
+        for name in self.darwin_topics.iter().map(|t| t.trim()) {
+            if name.is_empty() || topics.iter().any(|t| t == name) {
+                continue;
+            }
+            anyhow::ensure!(
+                valid_topic(name),
+                "DARWIN_TOPICS has an illegal topic name {name:?} (letters, digits, '.', '_' and \
+                 '-' only)"
+            );
+            topics.push(name.to_owned());
+        }
+        if topics.is_empty() {
+            return Ok(vec![self.kafka_topic.clone()]);
+        }
+        anyhow::ensure!(
+            topics.len() <= MAX_TOPICS,
+            "DARWIN_TOPICS names {} topics; at most {MAX_TOPICS}",
+            topics.len()
+        );
+        Ok(topics)
+    }
+
     /// The SASL user name and password: the explicit ones, else those in
     /// the JAAS line. `None` when neither gives both.
     pub(crate) fn sasl_credentials(&self) -> Option<(String, Secret)> {
@@ -182,6 +234,65 @@ mod tests {
         ];
         args.extend_from_slice(extra);
         Config::try_parse_from(args).expect("parses")
+    }
+
+    /// An unchanged deployment reads `KAFKA_TOPIC` and nothing else.
+    #[test]
+    fn the_topic_list_defaults_to_the_single_topic() {
+        assert_eq!(parse(&[]).topics().unwrap(), ["example-topic"]);
+        // The chart may render the variable empty.
+        assert_eq!(
+            parse(&["--darwin-topics", ""]).topics().unwrap(),
+            ["example-topic"]
+        );
+        assert_eq!(
+            parse(&["--darwin-topics", " , ,"]).topics().unwrap(),
+            ["example-topic"]
+        );
+    }
+
+    #[test]
+    fn the_topic_list_replaces_the_single_topic() {
+        // New only.
+        assert_eq!(
+            parse(&["--darwin-topics", "new-topic"]).topics().unwrap(),
+            ["new-topic"]
+        );
+        // Both: trimmed, repeats removed, order kept.
+        assert_eq!(
+            parse(&["--darwin-topics", "example-topic, new-topic,example-topic,"])
+                .topics()
+                .unwrap(),
+            ["example-topic", "new-topic"]
+        );
+    }
+
+    #[test]
+    fn the_topic_list_is_read_from_the_environment_variable_name() {
+        let config = Config::try_parse_from(["darwin-relay"]).ok();
+        // Without the required values it does not parse; the variable name
+        // is what matters here.
+        assert!(config.is_none());
+        let arg = <Config as clap::CommandFactory>::command()
+            .get_arguments()
+            .find(|a| a.get_id() == "darwin_topics")
+            .and_then(|a| a.get_env().map(|e| e.to_string_lossy().into_owned()));
+        assert_eq!(arg.as_deref(), Some("DARWIN_TOPICS"));
+    }
+
+    #[test]
+    fn bad_topic_lists_are_refused() {
+        for bad in ["^regex.*", "has space", "a/b", "..", "new topic,ok"] {
+            assert!(
+                parse(&["--darwin-topics", bad]).topics().is_err(),
+                "{bad:?} was accepted"
+            );
+        }
+        let nine = (0..9)
+            .map(|i| format!("t{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse(&["--darwin-topics", &nine]).topics().is_err());
     }
 
     #[test]
