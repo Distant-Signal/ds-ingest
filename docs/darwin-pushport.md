@@ -195,11 +195,15 @@ a warning); never in production.
 stored rows until the aggregator prunes them, then falls back to the
 boards. `ingestWriter.streams.darwin` and the ACL user may stay on.
 
-**First start** reads from the newest message (`autoOffsetReset: latest`):
-trains already running fill in as Darwin re-sends their state, schedules
-for later trains as Darwin publishes them. The Push Port's snapshot
-product (a full state, for a resync after a long outage) is not built;
-it is the later option for a gap longer than Kafka's retention.
+**First start** of a new consumer group reads from where `auto.offset.reset`
+says. The relay's own default is `latest` (trains already running fill in as
+Darwin re-sends their state, schedules for later trains as Darwin publishes
+them), but the chart's default is `autoOffsetReset: earliest`, which replays
+the topic's retention through the one partition; a topic added later
+(`DARWIN_TOPICS`) is a first start for that topic only and replays the same
+way under `earliest` (see "Reading more than one topic"). The Push Port's
+snapshot product (a full state, for a resync after a long outage) is not
+built; it is the later option for a gap longer than Kafka's retention.
 
 **Offset resets** are counted in
 `distant_signal_darwin_relay_offset_resets_total{reason}`: `no_committed_offset`
@@ -285,7 +289,7 @@ which a newly added topic is. The relay's own default is `latest`, but the
 **chart's default is `autoOffsetReset: earliest`** (ds-deploy `values.yaml`),
 so in production adding the new topic reads **its whole retention** through
 its single partition, in one burst, unless the deployment sets `latest`.
-This PR does not change that default. The owner accepts the replay: the
+The default is not changed by multi-topic support. The owner accepts the replay: the
 relay has handled 80k to 108k message bursts before, and every write is
 guarded by its Darwin `ts`, so a replayed message changes nothing it should
 not. What to expect when the topic is first added:
