@@ -11,7 +11,7 @@ off by default.
 ## What runs
 
 ```text
-RDM Push Port JSON topic (Kafka, SASL_SSL)
+RDM Push Port topic(s) (Kafka, SASL_SSL; JSON)
   -> darwin-relay            decode, keep, merge 30 s of messages
   -> ds:ingest:darwin        Redis stream, schema darwin-pushport/1
   -> ingest-writer           ds_store::darwin::apply
@@ -195,11 +195,15 @@ a warning); never in production.
 stored rows until the aggregator prunes them, then falls back to the
 boards. `ingestWriter.streams.darwin` and the ACL user may stay on.
 
-**First start** reads from the newest message (`autoOffsetReset: latest`):
-trains already running fill in as Darwin re-sends their state, schedules
-for later trains as Darwin publishes them. The Push Port's snapshot
-product (a full state, for a resync after a long outage) is not built;
-it is the later option for a gap longer than Kafka's retention.
+**First start** of a new consumer group reads from where `auto.offset.reset`
+says. The relay's own default is `latest` (trains already running fill in as
+Darwin re-sends their state, schedules for later trains as Darwin publishes
+them), but the chart's default is `autoOffsetReset: earliest`, which replays
+the topic's retention through the one partition; a topic added later
+(`DARWIN_TOPICS`) is a first start for that topic only and replays the same
+way under `earliest` (see "Reading more than one topic"). The Push Port's
+snapshot product (a full state, for a resync after a long outage) is not
+built; it is the later option for a gap longer than Kafka's retention.
 
 **Offset resets** are counted in
 `distant_signal_darwin_relay_offset_resets_total{reason}`: `no_committed_offset`
@@ -210,6 +214,130 @@ retention). Either means the relay started where `autoOffsetReset` says
 rather than where it left off: with `latest`, the records in between were
 skipped. The first start of a new consumer group counts one
 `no_committed_offset` per partition.
+
+## Reading more than one topic
+
+Added when the JSON topic (`...-IIII2_0-JSON`) went quiet while another
+Push Port topic (no `-JSON` suffix) carried data. Topic names are deployment
+configuration (the Secret's `kafka-topic`, and the new `DARWIN_TOPICS`);
+none is written in the code beyond what the Secret says.
+
+| Env | Default | Meaning |
+|---|---|---|
+| `KAFKA_TOPIC` | (required, the Secret's `kafka-topic`) | the topic read when `DARWIN_TOPICS` is unset or empty |
+| `DARWIN_TOPICS` | unset | comma-separated topics to read; when it names any it **replaces** `KAFKA_TOPIC`. Names are trimmed, repeats dropped; letters, digits, `.`, `_`, `-` only (a `^` prefix would be a regex subscription and is refused), at most 8 |
+| `KAFKA_AUTO_OFFSET_RESET` | `latest` in the relay, **`earliest` in the chart** | unchanged; one value for every topic with no committed offset for the group (see below: a new topic replays its retention under `earliest`) |
+
+Modes, all with the same Secret, group and credentials:
+
+| Mode | `DARWIN_TOPICS` |
+|---|---|
+| current only (default, unchanged) | unset |
+| new only | `<new topic>` |
+| both at once | `<current topic>,<new topic>` |
+
+One consumer, one subscription to the list, **one consumer group**. Offsets
+are committed per topic partition, so each topic resumes where it left off
+whatever the others do. Per-topic groups would need a second RDM-issued group
+(the group id is a Secret value and its ACLs are RDM's), and would make the
+rebuild and readiness logic per consumer for no gain: nothing here depends
+on the topics sharing a group. Changing `DARWIN_TOPICS` is a rolling change
+of the subscription: the group rebalances, nothing else.
+
+**Why both at once is safe.** The same Darwin message may arrive on both
+topics, and a topic may replay about an hour after a burst. Nothing needs
+a dedupe step, and none was added:
+
+- The batch key names `<topic>:<partition>@<offsets>`, so the two topics'
+  entries have different keys and the writer applies both. The second
+  changes nothing.
+- Every stored row is guarded by its Darwin `ts` (ds-core's
+  `ds_store::darwin`: schedules, TS locations and associations are written
+  only when the stored time is not newer; a service's `message_ts` and a
+  deactivation take the `GREATEST`). An older or equal copy cannot replace
+  newer data, in either order.
+- The `darwin-pushport` freshness marker is `GREATEST` of the stored value
+  and the batch's newest Darwin `ts`: it is the newest message across
+  topics, and a replay cannot pull it back.
+- Within the relay, a batch that holds both topics' copies merges to the
+  same rows whatever the order (`Batch::merge` keeps the newest per key).
+
+Tests: `relay::tests::a_message_on_both_topics_merges_to_one_copy`,
+`an_older_copy_from_the_other_topic_never_wins`, and the database test
+`the_same_messages_from_two_topics_in_any_order_change_nothing_backwards`
+(`crates/ingest-writer/tests/darwin_handler.rs`: duplicate and out-of-order
+entries from two topics, rows and marker never move back).
+
+**Format safety.** A topic's payload format is only known once it is read.
+A record that does not decode as a JSON Push Port document is never fatal:
+an XML document counts `records_total{outcome="xml"}`, anything else (not
+JSON, not a Push Port root, an unknown envelope, a bad gzip) counts
+`outcome="malformed"`, each per `topic`. It is skipped, its offset is
+committed, and a WARN is logged at most once a minute per topic and outcome
+with the topic, partition, offset, how many were swallowed since the last
+line and a 48-byte prefix of the record (printable ASCII, everything else a
+`.`). An XML parser is not part of this relay: a topic that carries XML
+shows as `xml` records, no `document`, and its data does not flow. JSON that
+has neither an update (`uR`, `sR`) nor a `ts` is `malformed` now, not a
+heartbeat (it was counted as one before). The first thing to look at after
+enabling a topic is therefore `records_total{topic}` by `outcome`.
+
+**Offsets for a topic the group has never read: expect a replay.**
+`auto.offset.reset` is one value for the whole consumer, and librdkafka
+applies it to any assigned partition with no committed offset for the group,
+which a newly added topic is. The relay's own default is `latest`, but the
+**chart's default is `autoOffsetReset: earliest`** (ds-deploy `values.yaml`),
+so in production adding the new topic reads **its whole retention** through
+its single partition, in one burst, unless the deployment sets `latest`.
+The default is not changed by multi-topic support. The owner accepts the replay: the
+relay has handled 80k to 108k message bursts before, and every write is
+guarded by its Darwin `ts`, so a replayed message changes nothing it should
+not. What to expect when the topic is first added:
+
+- `consumer_lag{topic="<new>"}` jumps, then drains; `DistantSignalDarwinConsumerLagHigh`
+  fires until it has caught up.
+- `offset_resets_total{reason="no_committed_offset",topic="<new>"}` rises by
+  one per partition, and the OffsetReset alert fires once. Not a fault.
+- `DistantSignalDarwinPushPortStale` and `DistantSignalIngestSourceStale{source="darwin-pushport"}`
+  clear as the relay catches up (the marker only moves forward).
+- Rows end up at the newest Darwin state per key; older replayed messages
+  write nothing. The sequence metrics see regressions and, depending on
+  where it starts, a jump.
+
+Setting the global value to `latest` would avoid the replay, but would also
+**silently skip messages if the old topic ever lost its committed offset**
+(the same setting applies to it), which is why it is not recommended here.
+There is no per-topic setting in one consumer.
+
+**Rollout** (the deploy values are the ds-deploy follow-up below):
+
+1. Release the relay image. Nothing changes: `DARWIN_TOPICS` is unset.
+2. Set `DARWIN_TOPICS` to `<current topic>,<new topic>`. Watch
+   `distant_signal_darwin_relay_records_total` by `topic` and `outcome`,
+   `last_message_timestamp_seconds{topic}` (age =
+   `time() - max by (topic) (...)`), `consumer_lag{topic}`, and that
+   `outcome` is `document` on the new topic and `xml`/`malformed` stay 0.
+3. When the old topic is known to be dead, either leave it (it costs nothing)
+   or set `DARWIN_TOPICS` to the new topic alone.
+
+**Rollback:** unset `DARWIN_TOPICS` (the single-topic behaviour, from the
+Secret's `kafka-topic`), or set it to the old topic. The new topic's
+committed offsets stay with the group, so reading it again later resumes
+there (or at `latest` if retention has passed them).
+
+**Metrics.** Names are unchanged; these series gained a `topic` label (the
+Kafka topic name): `records_total`, `last_message_timestamp_seconds`,
+`consumer_lag` (with `partition`), `offset_resets_total`, and the stall
+series below. Aggregating queries read the same numbers as before: the
+`DistantSignalDarwinPushPortStale` style `max(distant_signal_darwin_relay_last_message_timestamp_seconds)`
+is the newest message across topics, and a `sum by (outcome)` of records is
+unchanged. A rule that selects the bare series without aggregating now sees
+one series per topic, and so would alert for a topic that is quiet while the
+other flows: aggregate it. `last_message_timestamp_seconds{topic}` no longer
+moves backwards when a topic replays old messages. The per-minute
+`heartbeat` log line stays one line for the process (records read and lag
+summed over the topics); the per-topic view is the metrics and the
+watchdog's log lines.
 
 ## Stall watchdog (DS-911)
 
@@ -248,7 +376,15 @@ committed offset, never `earliest`. Offsets still held for the AOF fsync
 writer's Darwin timestamp guards absorb, never a gap. Offsets are committed
 only after the batch is in Redis, as before.
 
-Metrics (all `distant_signal_darwin_relay_`; every series is registered at 0):
+**Per topic.** With more than one topic each has its own silence clock,
+episodes, WARN lines and metrics (a `topic` label on every series below), so
+a topic that RDM stopped producing is seen as that, not hidden by a busy
+one. The consumer is one client for all the topics, so `rebuild` happens
+only when **every** topic is stalled at once (a wedged client silences them
+all); a single quiet topic is only observed, and does not have the healthy
+topic's consumer rebuilt every hour. With one topic nothing differs.
+
+Metrics (all `distant_signal_darwin_relay_`, all with `topic`; every series is registered at 0 for each topic):
 
 - `stalls_total{action}`: `observe` counts episodes, `rebuild` counts
   rebuilds.
@@ -269,6 +405,12 @@ stall that ends with no rebuild (`recovered{observe}`) says nothing either way
 about the client. **It cannot recover messages RDM never published**: a
 silence upstream is a gap in Darwin's data that closes as Darwin re-sends each
 running train's state (see "First start").
+
+ds-deploy follow-up for several topics (a separate PR, after this image):
+`darwinRelay.kafka.topics` (a list, default empty) rendered as `DARWIN_TOPICS`
+(comma-joined; nothing rendered while the list is empty), the topic-aware
+alerts (aggregate the per-topic series, or alert per topic), and the broker
+port is unchanged. The stall-watchdog follow-up below is separate.
 
 ds-deploy follow-up (a separate PR, after this image): `darwinRelay.stallWatchdog.*`
 values (`mode`, `minutes`, `quietStartUtc`, `quietEndUtc`, `quietMinutes`,

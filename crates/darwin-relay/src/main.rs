@@ -1,7 +1,8 @@
 //! `darwin-relay` (DS-152;
 //! docs/superpowers/specs/2026-10-21-pre-departure-prediction-design.md
 //! phase 3, docs/darwin-pushport.md): the one Kafka client of the Rail
-//! Data Marketplace's Darwin Push Port JSON topic. It keeps the parts DS
+//! Data Marketplace's Darwin Push Port JSON topic, or several
+//! (`DARWIN_TOPICS`; docs/darwin-pushport.md). It keeps the parts DS
 //! uses (schedules, train status platforms and forecasts, associations,
 //! deactivations; [`pushport`]), merges a few seconds of messages into one
 //! `darwin-pushport/1` batch and produces it on `ds:ingest:darwin`, which
@@ -56,9 +57,11 @@ async fn run() -> anyhow::Result<()> {
     if config.darwin_late_reason_sampling {
         sampling::enable();
     }
+    // The topics to read: `DARWIN_TOPICS`, else the one `KAFKA_TOPIC`.
+    let topics = config.topics()?;
     if config.metrics.metrics_enabled {
         ds_runtime::metrics::install(config.metrics_port)?;
-        metrics::register();
+        metrics::register(&topics);
     }
     // One INFO line per interval: alive, items done, idle time (docs/ingest-heartbeat.md).
     let _heartbeat = heartbeat::spawn(config.heartbeat.interval());
@@ -103,7 +106,11 @@ async fn run() -> anyhow::Result<()> {
     let mut source =
         kafka::KafkaSource::connect(&config, ready, progress.clone(), Arc::clone(&rebuild))?;
     // Off by default (DARWIN_STALL_WATCHDOG_MODE); never fails /livez.
-    let _watchdog = watchdog::spawn(watchdog::Params::from_config(&config), rebuild);
+    let _watchdog = watchdog::spawn(
+        watchdog::Params::from_config(&config),
+        topics.clone(),
+        rebuild,
+    );
     let limits = relay::Limits {
         max_age: Duration::from_secs(config.batch_max_secs.max(1)),
         max_records: config.batch_max_records.max(1),
@@ -111,7 +118,8 @@ async fn run() -> anyhow::Result<()> {
     tracing::info!(
         stream,
         maxlen,
-        topic = %config.kafka_topic,
+        topics = ?topics,
+        auto_offset_reset = %config.kafka_auto_offset_reset,
         batch_max_secs = config.batch_max_secs,
         "darwin-relay started"
     );

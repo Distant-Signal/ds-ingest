@@ -70,6 +70,8 @@ pub(crate) enum DecodeError {
     UnknownPayload,
     #[error("gzip: {0}")]
     Gzip(String),
+    #[error("the JSON has no Push Port update (uR, sR) and no ts: not a Push Port document")]
+    NotPushPort,
     #[error("the document has no valid ts: {0:?}")]
     BadTimestamp(Option<String>),
 }
@@ -239,7 +241,14 @@ pub(crate) fn parse_document(doc: &Value) -> Result<Decoded, DecodeError> {
         .filter_map(|key| doc.get(*key))
         .collect();
     if updates.is_empty() {
-        return Ok(Decoded::Heartbeat);
+        // A heartbeat is a `Pport` root with its `ts` and no update. A JSON
+        // value that is not even that (another topic's format, an error
+        // body) is not a Push Port document: counted as malformed, not
+        // passed off as a heartbeat.
+        return match doc.get("ts") {
+            Some(_) => Ok(Decoded::Heartbeat),
+            None => Err(DecodeError::NotPushPort),
+        };
     }
     let ts = parse_ts(doc)?;
     let mut batch = Batch::default();
@@ -570,6 +579,42 @@ mod tests {
             decode_record(fixture("heartbeat.json").as_bytes()),
             Ok(Decoded::Heartbeat)
         );
+    }
+
+    /// Anything that is not a Push Port document, from a topic whose format
+    /// is not the one this relay reads, is an error to count and skip, never
+    /// a panic and never a heartbeat.
+    #[test]
+    fn json_that_is_not_a_push_port_document_is_not_a_heartbeat() {
+        for value in [
+            r#"{"hello":"world"}"#,
+            "[1,2,3]",
+            "42",
+            r#""text""#,
+            "null",
+            r#"{"bytes":{"nested":true}}"#,
+            r#"{"bytes":"{\"other\":1}"}"#,
+        ] {
+            assert!(
+                decode_record(value.as_bytes()).is_err(),
+                "{value} decoded as {:?}",
+                decode_record(value.as_bytes())
+            );
+        }
+    }
+
+    /// Bytes that are no format at all (Avro or Protobuf framing, a text
+    /// error) fail to decode instead of panicking.
+    #[test]
+    fn binary_and_empty_records_are_errors() {
+        for value in [
+            &b""[..],
+            b"\x00\x00\x00\x00\x01\x08abc",
+            b"\xff\xfe\x00",
+            b"Error: nope",
+        ] {
+            assert!(decode_record(value).is_err(), "{value:?}");
+        }
     }
 
     #[test]

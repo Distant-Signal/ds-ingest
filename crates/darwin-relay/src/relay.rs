@@ -16,6 +16,21 @@
 //! **Duplicates** (a re-read after a restart or a rebalance) are harmless:
 //! every stored row is guarded by its Darwin timestamp.
 //!
+//! **Several topics** (`DARWIN_TOPICS`) change nothing here: a record names
+//! its topic, a batch may hold records of more than one, and the batch key
+//! and the offsets to commit are per topic partition. The same Darwin
+//! message arriving on two topics, or in either order, merges to the same
+//! rows ([`Batch::merge`] keeps the newest per key, order-independently)
+//! and, across batches, is absorbed by the writer's timestamp guards and
+//! its `GREATEST` freshness marker; the keys differ (different topics), so
+//! the writer applies both and the second changes nothing.
+//!
+//! **A record that is not a JSON Push Port document** (a topic's format is
+//! only known once it is read) is counted per topic
+//! (`records_total{outcome="xml"|"malformed"}`), logged at most once per
+//! [`SKIP_LOG_EVERY`] per topic and outcome with a short safe prefix, and
+//! committed past like any record that can never decode.
+//!
 //! **The batch key** ([`Accumulator::key`]) names the records it holds:
 //! per topic partition, the offset range and the Kafka timestamp of its
 //! first record. The writer keeps applied keys for 48 hours and skips an
@@ -28,8 +43,9 @@
 //! (`darwin-pushport:0@120-180`, before DS-534) cannot match a new key;
 //! they age out of the writer's dedup table on their own.
 
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -62,6 +78,74 @@ pub(crate) struct Limits {
     pub max_records: usize,
 }
 
+/// At most one skip log line per topic and outcome per this long, with the
+/// number suppressed since the last: a topic in another format would
+/// otherwise write a line per record.
+const SKIP_LOG_EVERY: Duration = Duration::from_secs(60);
+/// How many leading bytes of a skipped record a log line shows.
+const PREFIX_BYTES: usize = 48;
+
+/// Decides which skips get a log line.
+#[derive(Default)]
+struct SkipLog {
+    seen: HashMap<(String, &'static str), (Instant, u64)>,
+}
+
+impl SkipLog {
+    /// `Some(suppressed)` when a line should be written now, with the
+    /// number of skips since the last line; `None` when this one is
+    /// swallowed (and counted).
+    fn check(&mut self, topic: &str, outcome: &'static str, now: Instant) -> Option<u64> {
+        let slot = self.seen.entry((topic.to_owned(), outcome));
+        match slot {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((now, 0));
+                Some(0)
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let (last, suppressed) = o.get_mut();
+                if now.saturating_duration_since(*last) >= SKIP_LOG_EVERY {
+                    let n = *suppressed;
+                    *last = now;
+                    *suppressed = 0;
+                    Some(n)
+                } else {
+                    *suppressed += 1;
+                    None
+                }
+            }
+        }
+    }
+}
+
+static SKIP_LOG: Mutex<Option<SkipLog>> = Mutex::new(None);
+
+fn skip_log_due(topic: &str, outcome: &'static str) -> Option<u64> {
+    SKIP_LOG
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(SkipLog::default)
+        .check(topic, outcome, Instant::now())
+}
+
+/// The first bytes of a record for a log line: printable ASCII as it is,
+/// anything else (gzip, Avro or Protobuf framing, a multi-byte character cut
+/// in half) as `.`, so the line stays one line of plain text. A record is
+/// public feed data, never a credential.
+fn safe_prefix(payload: &[u8]) -> String {
+    payload
+        .iter()
+        .take(PREFIX_BYTES)
+        .map(|&b| {
+            if (0x20..0x7f).contains(&b) {
+                char::from(b)
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct Accumulator {
     batch: Batch,
@@ -69,11 +153,18 @@ struct Accumulator {
     /// timestamp of its first record.
     offsets: BTreeMap<(String, i32), Range>,
     records: usize,
-    newest: Option<DateTime<Utc>>,
+    /// The newest Darwin `ts` per topic.
+    newest: BTreeMap<String, DateTime<Utc>>,
 }
 
 impl Accumulator {
     fn add(&mut self, record: &Record) {
+        self.add_at(record, Utc::now());
+    }
+
+    /// [`Self::add`] with the clock given: a message time more than the
+    /// writer's skew past `now` is a future time.
+    fn add_at(&mut self, record: &Record, now: DateTime<Utc>) {
         self.records += 1;
         self.offsets
             .entry((record.topic.clone(), record.partition))
@@ -85,28 +176,50 @@ impl Accumulator {
             });
         match pushport::decode_record(&record.payload) {
             Ok(Decoded::Document(batch)) => {
-                metrics::record("document");
-                self.newest = self.newest.max(batch.newest_ts());
+                metrics::record("document", &record.topic);
+                // A message stamped in the future is counted and left out of
+                // the newest time, before the max: it must not discard the
+                // batch's valid newest time. It is still merged and published.
+                if let Some(ts) = batch.newest_ts() {
+                    if metrics::is_future(ts, now) {
+                        metrics::future_timestamp(&record.topic);
+                    } else {
+                        self.newest
+                            .entry(record.topic.clone())
+                            .and_modify(|newest| *newest = (*newest).max(ts))
+                            .or_insert(ts);
+                    }
+                }
                 self.batch.merge(batch);
             }
-            Ok(Decoded::Heartbeat) => metrics::record("heartbeat"),
+            Ok(Decoded::Heartbeat) => metrics::record("heartbeat", &record.topic),
             Ok(Decoded::Xml) => {
-                metrics::record("xml");
-                tracing::warn!(
-                    partition = record.partition,
-                    offset = record.offset,
-                    "skipping an XML Push Port record: this relay reads the JSON topic"
-                );
+                metrics::record("xml", &record.topic);
+                if let Some(suppressed) = skip_log_due(&record.topic, "xml") {
+                    tracing::warn!(
+                        topic = %record.topic,
+                        partition = record.partition,
+                        offset = record.offset,
+                        suppressed,
+                        prefix = %safe_prefix(&record.payload),
+                        "skipping an XML Push Port record: this relay reads JSON"
+                    );
+                }
             }
             Err(err) => {
-                metrics::record("malformed");
-                tracing::error!(
-                    partition = record.partition,
-                    offset = record.offset,
-                    error = %err,
-                    bytes = record.payload.len(),
-                    "skipping a Push Port record that cannot be decoded"
-                );
+                metrics::record("malformed", &record.topic);
+                if let Some(suppressed) = skip_log_due(&record.topic, "malformed") {
+                    tracing::warn!(
+                        topic = %record.topic,
+                        partition = record.partition,
+                        offset = record.offset,
+                        error = %err,
+                        bytes = record.payload.len(),
+                        suppressed,
+                        prefix = %safe_prefix(&record.payload),
+                        "skipping a record that is not a JSON Push Port document"
+                    );
+                }
             }
         }
     }
@@ -195,8 +308,8 @@ pub(crate) async fn run_cycle<S: RecordSource, K: BatchSink>(
         metrics::rows("associations", acc.batch.associations.len());
         metrics::rows("deactivated", acc.batch.deactivated.len());
     }
-    if let Some(newest) = acc.newest {
-        metrics::last_message(newest);
+    for (topic, newest) in &acc.newest {
+        metrics::last_message(topic, *newest);
     }
     if acc.records > 0 {
         source.commit(&acc.commit_offsets())?;
@@ -436,6 +549,216 @@ mod tests {
             .expect("cycle");
         assert_eq!(sink.published, []);
         assert_eq!(source.committed, vec![vec![("t".to_owned(), 0, 21)]]);
+    }
+
+    fn on(topic: &str, record: Record) -> Record {
+        Record {
+            topic: topic.to_owned(),
+            ..record
+        }
+    }
+
+    /// A TS message (fixture `ts.json`) re-stamped `seconds` later, so the
+    /// same train location arrives with different Darwin times, as a
+    /// duplicate or a stale copy would.
+    fn ts_at(seconds: i64) -> Vec<u8> {
+        let text = String::from_utf8(fixture("ts.json")).unwrap();
+        // The fixture's own message time is 2099-01-01T09:01:00.1+00:00.
+        let stamped = format!(
+            "2099-01-01T09:{:02}:{:02}.1+00:00",
+            1 + seconds / 60,
+            seconds % 60
+        );
+        assert!(text.contains("2099-01-01T09:01:00.1+00:00"));
+        text.replace("2099-01-01T09:01:00.1+00:00", &stamped)
+            .into_bytes()
+    }
+
+    async fn relay(records: Vec<Record>) -> (FakeSource, FakeSink) {
+        let mut source = FakeSource {
+            records: VecDeque::from(records),
+            committed: Vec::new(),
+        };
+        let mut sink = FakeSink::default();
+        let limits = Limits {
+            max_age: Duration::from_secs(5),
+            max_records: 100,
+        };
+        run_cycle(&mut source, &mut sink, limits)
+            .await
+            .expect("cycle");
+        (source, sink)
+    }
+
+    /// The same message on both topics (offsets differ, bytes are equal)
+    /// merges to exactly the rows one copy gives, and each topic's offsets
+    /// are committed separately, and the key names both.
+    #[tokio::test]
+    async fn a_message_on_both_topics_merges_to_one_copy() {
+        let (_, single) = relay(vec![on("old", record(10, ts_at(0)))]).await;
+        let (source, both) = relay(vec![
+            on("old", record(10, ts_at(0))),
+            on("new", record(500, ts_at(0))),
+        ])
+        .await;
+        assert_eq!(both.published.len(), 1);
+        assert_eq!(both.published[0].1, single.published[0].1);
+        assert_eq!(
+            both.published[0].0,
+            "darwin-pushport:new:0@500-500~1763294400500,old:0@10-10~1763294400010"
+        );
+        assert_eq!(
+            source.committed,
+            vec![vec![("new".to_owned(), 0, 500), ("old".to_owned(), 0, 10)]]
+        );
+    }
+
+    /// An older copy that arrives after a newer one (the other topic lags,
+    /// or replays its last hour) never replaces the newer rows, whichever
+    /// order the topics deliver in.
+    #[tokio::test]
+    async fn an_older_copy_from_the_other_topic_never_wins() {
+        let newer = ts_at(30);
+        let older = ts_at(5);
+        let (_, a) = relay(vec![
+            on("old", record(1, newer.clone())),
+            on("new", record(1, older.clone())),
+        ])
+        .await;
+        let (_, b) = relay(vec![
+            on("new", record(1, older)),
+            on("old", record(1, newer)),
+        ])
+        .await;
+        let rows = |sink: &FakeSink| sink.published[0].1.clone();
+        assert_eq!(rows(&a), rows(&b), "delivery order changed the rows");
+        let ts = rows(&a).status_calls[0].ts;
+        assert_eq!(ts.to_rfc3339(), "2099-01-01T09:01:30.100+00:00");
+    }
+
+    /// Each topic keeps its own newest message time, and a replay on one
+    /// topic does not touch the other's.
+    #[tokio::test]
+    async fn the_newest_message_is_tracked_per_topic() {
+        let mut acc = Accumulator::default();
+        // The fixture times are in 2099: take the clock there too.
+        let now = DateTime::parse_from_rfc3339("2099-01-01T09:05:00Z")
+            .unwrap()
+            .to_utc();
+        acc.add_at(&on("old", record(1, ts_at(30))), now);
+        acc.add_at(&on("old", record(2, ts_at(5))), now);
+        acc.add_at(&on("new", record(1, ts_at(10))), now);
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().to_utc();
+        assert_eq!(acc.newest["old"], at("2099-01-01T09:01:30.1+00:00"));
+        assert_eq!(acc.newest["new"], at("2099-01-01T09:01:10.1+00:00"));
+    }
+
+    /// One future-stamped message in a batch is counted once and left out
+    /// of the newest time, but is still published and committed; the
+    /// batch's valid newest message sets the gauge.
+    #[tokio::test]
+    async fn a_future_message_in_a_batch_does_not_discard_the_valid_newest_time() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        let normal = DateTime::from_timestamp(Utc::now().timestamp() - 60, 0).unwrap();
+        let stamp = |ts: &str| {
+            String::from_utf8(fixture("ts.json"))
+                .unwrap()
+                .replace("2099-01-01T09:01:00.1+00:00", ts)
+                .into_bytes()
+        };
+        let (source, sink) = relay(vec![
+            on("fut", record(1, stamp(&normal.to_rfc3339()))),
+            // 2099: far past the skew. Its time is the batch's newest row.
+            on("fut", record(2, ts_at(0))),
+        ])
+        .await;
+        assert_eq!(
+            sink.published.len(),
+            1,
+            "the future message is still published"
+        );
+        assert_eq!(source.committed, vec![vec![("fut".to_owned(), 0, 2)]]);
+        let rendered = handle.render();
+        let name = "distant_signal_darwin_relay_last_message_timestamp_seconds";
+        assert!(
+            rendered.contains(&format!("{name}{{topic=\"fut\"}} {}", normal.timestamp())),
+            "{rendered}"
+        );
+        assert!(
+            rendered
+                .contains("distant_signal_darwin_relay_future_timestamps_total{topic=\"fut\"} 1\n"),
+            "{rendered}"
+        );
+    }
+
+    /// A topic in another format: XML, binary, empty and non-Push-Port
+    /// JSON are each skipped without an error, counted per topic and
+    /// committed past, and a good record after them still gets through.
+    #[tokio::test]
+    async fn a_topic_in_another_format_is_counted_skipped_and_committed() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        let (source, sink) = relay(vec![
+            on(
+                "odd",
+                record(1, b"<Pport ts=\"2099-01-01T09:01:00Z\"/>".to_vec()),
+            ),
+            on("odd", record(2, b"\x00\x00\x00\x00\x01\x0aavro".to_vec())),
+            on("odd", record(3, Vec::new())),
+            on("odd", record(4, br#"{"not":"pushport"}"#.to_vec())),
+            on("odd", record(5, ts_at(0))),
+        ])
+        .await;
+        assert_eq!(sink.published.len(), 1);
+        assert_eq!(source.committed, vec![vec![("odd".to_owned(), 0, 5)]]);
+        let rendered = handle.render();
+        for series in [
+            "distant_signal_darwin_relay_records_total{outcome=\"xml\",topic=\"odd\"} 1",
+            "distant_signal_darwin_relay_records_total{outcome=\"malformed\",topic=\"odd\"} 3",
+            "distant_signal_darwin_relay_records_total{outcome=\"document\",topic=\"odd\"} 1",
+            // The fixture is stamped 2099: ignored by the last-message gauge.
+            "distant_signal_darwin_relay_future_timestamps_total{topic=\"odd\"} 1",
+        ] {
+            assert!(
+                rendered.contains(series),
+                "{series} missing from {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn skip_logs_are_rate_limited_per_topic_and_outcome() {
+        let start = Instant::now();
+        let mut log = SkipLog::default();
+        assert_eq!(log.check("a", "xml", start), Some(0));
+        assert_eq!(log.check("a", "xml", start + Duration::from_secs(1)), None);
+        assert_eq!(log.check("a", "xml", start + Duration::from_secs(2)), None);
+        // Another topic, and another outcome, have their own allowance.
+        assert_eq!(
+            log.check("b", "xml", start + Duration::from_secs(2)),
+            Some(0)
+        );
+        assert_eq!(
+            log.check("a", "malformed", start + Duration::from_secs(2)),
+            Some(0)
+        );
+        // After the interval the line returns with the count it swallowed.
+        assert_eq!(log.check("a", "xml", start + SKIP_LOG_EVERY), Some(2));
+        assert_eq!(log.check("a", "xml", start + SKIP_LOG_EVERY), None);
+    }
+
+    #[test]
+    fn the_logged_prefix_is_short_and_plain_text() {
+        assert_eq!(safe_prefix(b"<Pport ts=\"x\">"), "<Pport ts=\"x\">");
+        assert_eq!(
+            safe_prefix(&[0x1f, 0x8b, 0x08, b'a', b'\n', 0xff]),
+            "...a.."
+        );
+        let long = vec![b'x'; 500];
+        assert_eq!(safe_prefix(&long).len(), PREFIX_BYTES);
     }
 
     fn key_of(records: &[Record]) -> String {
