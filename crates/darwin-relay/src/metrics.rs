@@ -356,6 +356,7 @@ pub(crate) fn register(topics: &[String]) {
         for name in [SEQUENCE_GAPS, SEQUENCE_MISSED, SEQUENCE_REGRESSIONS] {
             metrics::counter!(metric_name(name), "topic" => topic.clone()).increment(0);
         }
+        metrics::counter!(metric_name(FUTURE_TIMESTAMPS), "topic" => topic.clone()).increment(0);
     }
 }
 
@@ -418,6 +419,22 @@ mod tests {
                     "{series} missing from {rendered}"
                 );
             }
+        }
+    }
+
+    /// The future-timestamp counter exists at 0 for each topic from the
+    /// start, so a first skewed message shows in `increase()`.
+    #[test]
+    fn future_timestamps_are_registered_at_zero_per_topic() {
+        let rendered = render(|| register(&topics()));
+        for topic in ["old-topic", "new-topic"] {
+            let series = format!(
+                "distant_signal_darwin_relay_future_timestamps_total{{topic=\"{topic}\"}} 0"
+            );
+            assert!(
+                rendered.contains(&series),
+                "{series} missing from {rendered}"
+            );
         }
     }
 
