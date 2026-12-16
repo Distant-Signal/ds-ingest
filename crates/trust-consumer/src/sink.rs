@@ -44,6 +44,28 @@ pub(crate) const DB_OPERATIONS: Operations = Operations {
     rejected: "rejected_by_db",
 };
 
+/// Records the `trust-movements` freshness marker at `at` (the newest time
+/// the relay published a parsed entry): `ingest_freshness.fetched_at`
+/// moves to `GREATEST(existing, at)`, so a replay or an older time never
+/// moves it back. On its own pooled connection, outside the batch
+/// transaction; see `freshness::record_best_effort` for the failure policy.
+pub(crate) async fn record_freshness(
+    pool: &PgPool,
+    at: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<()> {
+    // A transaction, so the server gives up too (`SET LOCAL
+    // statement_timeout`, which also bounds a wait on a row or table lock):
+    // dropping a timed-out future would leave the UPSERT running and its
+    // connection busy until the pool default of 60 s.
+    let mut tx = pool.begin().await?;
+    ds_runtime::pg::set_local_statement_timeout(&mut tx, crate::freshness::STATEMENT_TIMEOUT)
+        .await?;
+    ds_store::freshness::record_ingest(&mut tx, common::trust_feed::FRESHNESS_SOURCE, Some(at))
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// One destination for a batch's train events and forward signals.
 pub(crate) trait TrainEventSink {
     /// See [`Operations`].
@@ -778,5 +800,89 @@ mod db_tests {
     async fn an_empty_batch_writes_nothing() {
         let db = DbSink { pool: pool().await };
         assert_eq!(db.write(&[], &HashMap::new()).await.unwrap(), []);
+    }
+
+    /// The marker is recorded as the role under test (the `trust_consumer`
+    /// role in CI's per-service step, which the row policy pins to this one
+    /// source), and an older time, such as a replayed batch's, never moves
+    /// it back (`GREATEST`). Past times only, so the real clock in
+    /// `ingest-writer`'s RLS test still moves the row forward.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with DATABASE_URL set and --ignored"]
+    async fn the_marker_is_recorded_and_a_replayed_older_time_does_not_move_it_back() {
+        let pool = pool().await;
+        let at = |s: &str| s.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        let read = async || -> chrono::DateTime<chrono::Utc> {
+            sqlx::query_scalar("SELECT fetched_at FROM ingest_freshness WHERE source = $1")
+                .bind(common::trust_feed::FRESHNESS_SOURCE)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+
+        record_freshness(&pool, at("2026-01-01T00:00:10Z"))
+            .await
+            .unwrap();
+        let first = read().await;
+        assert!(first >= at("2026-01-01T00:00:10Z"), "{first}");
+        record_freshness(&pool, first + chrono::Duration::seconds(5))
+            .await
+            .unwrap();
+        assert_eq!(read().await, first + chrono::Duration::seconds(5));
+        // The replay: an older time is accepted and changes nothing.
+        record_freshness(&pool, first).await.unwrap();
+        record_freshness(&pool, at("2026-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(read().await, first + chrono::Duration::seconds(5));
+    }
+
+    /// A timed-out marker write does not hold its connection: with another
+    /// session holding a conflicting table lock, the write fails on the
+    /// server's own `statement_timeout` (57014), and the pool's only
+    /// connection is then free for the next write.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with DATABASE_URL set and --ignored"]
+    async fn a_marker_write_blocked_on_a_lock_times_out_and_frees_its_connection() {
+        let holder_pool = fixture_pool().await;
+        let one = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url())
+            .await
+            .unwrap();
+        let at = chrono::Utc::now() - chrono::Duration::days(1);
+        // Make sure the row exists before the lock is taken.
+        record_freshness(&one, at).await.unwrap();
+
+        let mut holder = holder_pool.begin().await.unwrap();
+        // SHARE conflicts with the ROW EXCLUSIVE lock of an INSERT or UPDATE.
+        sqlx::query("LOCK TABLE ingest_freshness IN SHARE MODE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            record_freshness(&one, at),
+        )
+        .await
+        .expect("the server gives up before the test's own bound");
+        let err = blocked.expect_err("blocked behind the table lock");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let code = err
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|db| db.code().map(std::borrow::Cow::into_owned));
+        assert_eq!(code.as_deref(), Some("57014"), "{err:#}");
+        holder.rollback().await.unwrap();
+
+        // The single connection went back to the pool usable.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            record_freshness(&one, at),
+        )
+        .await
+        .expect("the connection is free again")
+        .unwrap();
     }
 }

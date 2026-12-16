@@ -8,8 +8,8 @@
 //! Needs the per-service roles, so it runs under
 //! `scripts/test-postgres-roles.py --mode per-service` (CI's per-service
 //! step runs every `ingest-writer` DB test that way), which sets
-//! `DATABASE_URL_<ROLE>` for the writer, stations, incidents, api and
-//! aggregator roles. Without them it says so and passes: a plain superuser
+//! `DATABASE_URL_<ROLE>` for the writer, stations, incidents,
+//! `trust_consumer`, api and aggregator roles. Without them it says so and passes: a plain superuser
 //! connection is exempt from the policies, so there is nothing to check.
 //!
 //! Every write runs in a transaction that is rolled back, so the real
@@ -185,6 +185,10 @@ fn each_producer_records_only_allow_listed_sources() {
         ("writer", writer_sources()),
         ("stations", vec!["stations".to_owned()]),
         ("incidents", vec!["incidents".to_owned()]),
+        (
+            "trust_consumer",
+            vec![common::trust_feed::FRESHNESS_SOURCE.to_owned()],
+        ),
     ];
     for (role, sources) in producers {
         let policy = write_policy(grants, role);
@@ -227,18 +231,76 @@ async fn the_writer_records_tracked_stop_boards() {
     tx.rollback().await.unwrap();
 }
 
+/// The `trust_consumer` role's marker, beyond the shared cases above.
+async fn trust_consumer_marker_cases(trust_consumer: &PgPool) {
+    // The trust consumer's marker (`trust-movements`): inserted, then
+    // upserted onto its own row (GREATEST: an older time is harmless), but
+    // the row cannot be re-labelled as another feed's (WITH CHECK) and
+    // nothing can be deleted (no DELETE privilege). Rolled back.
+    let own = common::trust_feed::FRESHNESS_SOURCE;
+    let mut tx = trust_consumer.begin().await.unwrap();
+    // Postgres keeps microseconds.
+    let now = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 6);
+    for at in [now, now - chrono::Duration::hours(1)] {
+        ds_store::freshness::record_ingest(&mut tx, own, Some(at))
+            .await
+            .unwrap();
+    }
+    let kept: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT fetched_at FROM ingest_freshness WHERE source = $1")
+            .bind(own)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(kept, now, "an older time does not move the marker back");
+    let relabel = sqlx::query("UPDATE ingest_freshness SET source = 'stations' WHERE source = $1")
+        .bind(own)
+        .execute(&mut *tx)
+        .await
+        .map_err(anyhow::Error::from);
+    assert_eq!(
+        sqlstate(&relabel).as_deref(),
+        Some("42501"),
+        "trust_consumer relabelling its row: {relabel:?}"
+    );
+    tx.rollback().await.unwrap();
+    for source in [own, FIXTURE] {
+        let mut tx = trust_consumer.begin().await.unwrap();
+        let delete = sqlx::query("DELETE FROM ingest_freshness WHERE source = $1")
+            .bind(source)
+            .execute(&mut *tx)
+            .await
+            .map_err(anyhow::Error::from);
+        assert_eq!(
+            sqlstate(&delete).as_deref(),
+            Some("42501"),
+            "trust_consumer deleting {source}: {delete:?}"
+        );
+        tx.rollback().await.unwrap();
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the per-service roles: run under scripts/test-postgres-roles.py --mode per-service"]
 async fn each_producer_writes_only_its_own_freshness_rows() {
-    let (Some(writer), Some(stations), Some(incidents), Some(api), Some(aggregator)) = (
+    let (
+        Some(writer),
+        Some(stations),
+        Some(incidents),
+        Some(trust_consumer),
+        Some(api),
+        Some(aggregator),
+    ) = (
         pool("DATABASE_URL_WRITER").await,
         pool("DATABASE_URL_STATIONS").await,
         pool("DATABASE_URL_INCIDENTS").await,
+        pool("DATABASE_URL_TRUST_CONSUMER").await,
         pool("DATABASE_URL_API").await,
         pool("DATABASE_URL_AGGREGATOR").await,
-    ) else {
+    )
+    else {
         eprintln!(
-            "DATABASE_URL_WRITER/_STATIONS/_INCIDENTS/_API/_AGGREGATOR not set: run under \
+            "DATABASE_URL_WRITER/_STATIONS/_INCIDENTS/_TRUST_CONSUMER/_API/_AGGREGATOR not set: run under \
              scripts/test-postgres-roles.py --mode per-service; nothing checked"
         );
         return;
@@ -250,7 +312,7 @@ async fn each_producer_writes_only_its_own_freshness_rows() {
     .fetch_all(&api)
     .await
     .unwrap();
-    for role in ["incidents", "stations", "writer"] {
+    for role in ["incidents", "stations", "trust_consumer", "writer"] {
         for command in ["delete", "insert", "update"] {
             let name = format!("ds_grants_{role}_{command}");
             assert!(policies.contains(&name), "{name} missing from {policies:?}");
@@ -267,9 +329,11 @@ async fn each_producer_writes_only_its_own_freshness_rows() {
     // Each narrow role: its own source(s) succeed ...
     let writer_sources = writer_sources();
     let writer_sources: Vec<&str> = writer_sources.iter().map(String::as_str).collect();
-    let own: [(&str, &PgPool, &[&str]); 3] = [
+    let trust_sources = [common::trust_feed::FRESHNESS_SOURCE];
+    let own: [(&str, &PgPool, &[&str]); 4] = [
         ("stations", &stations, &["stations"]),
         ("incidents", &incidents, &["incidents"]),
+        ("trust_consumer", &trust_consumer, &trust_sources),
         ("writer", &writer, &writer_sources),
     ];
     for (role, pool, sources) in own {
@@ -302,6 +366,8 @@ async fn each_producer_writes_only_its_own_freshness_rows() {
         // ... and every row stays readable (the writer's gauge reads all).
         assert!(visible(pool, FIXTURE).await, "{role} reads every row");
     }
+
+    trust_consumer_marker_cases(&trust_consumer).await;
 
     // The shared island-of-Ireland names from before the per-network split
     // were dropped a release later: the writer may no longer record them.

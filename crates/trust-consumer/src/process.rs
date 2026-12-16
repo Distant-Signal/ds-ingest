@@ -311,6 +311,18 @@ pub(crate) struct ProcessorState {
     /// give operators an instant off switch").
     pub trust_timestamp_correction_enabled: bool,
 
+    /// The newest `FeedEntry::received_at_or(now)` (the time the relay
+    /// published the entry, never in the future) over the entries of the
+    /// CURRENT batch that parsed to at least one TRUST message: any message
+    /// type, duplicates included, unparseable payloads and envelope-only
+    /// failures excluded. `None` before the first batch, for a batch with
+    /// no such entry, and after [`ProcessorState::roll_back_batch`]. Set by
+    /// `run_once` (which resets it at the start of every call), read by
+    /// `main.rs` once the batch's write succeeded, to record the
+    /// `trust-movements` freshness marker. A field, not a `run_once` return
+    /// value, so its signature stays as it is.
+    pub batch_newest_received: Option<chrono::DateTime<chrono::Utc>>,
+
     /// Undo log for every mutation the CURRENT, not-yet-confirmed batch has
     /// made to the four maps above -- finding #4's fix. Appended to by the
     /// journaled mutators below (which are the only way `process_message`
@@ -373,6 +385,7 @@ impl Default for ProcessorState {
             resolved_last_active: HashMap::new(),
             activation_matched_awaiting_movement: HashSet::new(),
             trust_timestamp_correction_enabled: true,
+            batch_newest_received: None,
             journal: Vec::new(),
         }
     }
@@ -411,6 +424,8 @@ impl ProcessorState {
     /// `resolved_train_uid`/`resolved_train_id` resolution signal, which was
     /// exactly what used to be lost (finding #4).
     pub(crate) fn roll_back_batch(&mut self) {
+        // The batch will be re-read: it publishes no marker time of its own.
+        self.batch_newest_received = None;
         while let Some(change) = self.journal.pop() {
             match change {
                 StateChange::ResolvedAttributed { train_id, previous } => match previous {
@@ -1044,6 +1059,7 @@ pub(crate) async fn run_once<F: MovementFeed + movement_feed::DeadLetterSink>(
     let entries = feed.next_batch().await?;
     let mut events = Vec::new();
     let mut unparseable = Vec::new();
+    state.batch_newest_received = None;
 
     for entry in entries {
         let received_at = entry.received_at_or(now);
@@ -1092,6 +1108,9 @@ pub(crate) async fn run_once<F: MovementFeed + movement_feed::DeadLetterSink>(
                 continue;
             }
         };
+        if !messages.is_empty() {
+            state.batch_newest_received = state.batch_newest_received.max(Some(received_at));
+        }
         for message in messages {
             // Metrics recording, not a change to this function's return
             // value or any behavior the 25 existing tests in this module
@@ -5269,6 +5288,140 @@ mod tests {
             "and must still be reachable by the Activation direct match, with its own \
              pin_scheduled_departure carried through too (finding H3)"
         );
+    }
+
+    /// The freshness marker's time: the newest arrival time over the entries
+    /// that parsed to a message, never in the future, per call.
+    async fn newest_for(
+        entries: Vec<movement_feed::FeedEntry>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
+        let mut feed = FakeMovementFeed::with_entries(vec![entries]);
+        let reference = reference_with_one_pending(1, "WAT", "2026-08-28T18:32:00Z");
+        let mut state = ProcessorState::default();
+        run_once(&mut feed, &reference, &mut state, &TEST_STANOX_CRS, now)
+            .await
+            .unwrap();
+        state.batch_newest_received
+    }
+
+    fn entry_at(payload: &str, at: &str) -> movement_feed::FeedEntry {
+        movement_feed::FeedEntry {
+            payload: payload.to_owned(),
+            received_at: Some(at.parse().unwrap()),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_batch_newest_is_the_newest_parsed_entry_clamped_to_now() {
+        let now: chrono::DateTime<chrono::Utc> = "2026-08-29T00:10:00Z".parse().unwrap();
+        let newest = newest_for(
+            vec![
+                entry_at(ORIGIN_DEPARTURE, "2026-08-29T00:05:00Z"),
+                entry_at(ORIGIN_DEPARTURE, "2026-08-29T00:07:00Z"),
+                entry_at(ORIGIN_DEPARTURE, "2026-08-29T00:03:00Z"),
+            ],
+            now,
+        )
+        .await;
+        assert_eq!(newest, Some("2026-08-29T00:07:00Z".parse().unwrap()));
+
+        // An id ahead of this clock is clamped, never recorded as the future.
+        let skewed = newest_for(
+            vec![entry_at(ORIGIN_DEPARTURE, "2026-08-29T01:00:00Z")],
+            now,
+        )
+        .await;
+        assert_eq!(skewed, Some(now));
+
+        // No known arrival time: this cycle's `now`.
+        let unknown = newest_for(vec![movement_feed::FeedEntry::new(ORIGIN_DEPARTURE)], now).await;
+        assert_eq!(unknown, Some(now));
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_only_unparseable_payloads_has_no_newest() {
+        let now: chrono::DateTime<chrono::Utc> = "2026-08-29T00:10:00Z".parse().unwrap();
+        let newest = newest_for(
+            vec![
+                entry_at("not json at all", "2026-08-29T00:05:00Z"),
+                entry_at("{\"also\": \"not an array\"", "2026-08-29T00:06:00Z"),
+            ],
+            now,
+        )
+        .await;
+        assert_eq!(newest, None);
+        assert_eq!(newest_for(vec![], now).await, None, "an empty batch");
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_entry_does_not_move_the_newest_of_its_batch() {
+        let now: chrono::DateTime<chrono::Utc> = "2026-08-29T00:10:00Z".parse().unwrap();
+        let newest = newest_for(
+            vec![
+                entry_at(ORIGIN_DEPARTURE, "2026-08-29T00:02:00Z"),
+                entry_at("not json at all", "2026-08-29T00:09:00Z"),
+            ],
+            now,
+        )
+        .await;
+        assert_eq!(newest, Some("2026-08-29T00:02:00Z".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_only_duplicates_still_has_a_newest() {
+        // The same movement twice in one batch, then again in the next: the
+        // second batch derives no new events but the feed is alive.
+        let now: chrono::DateTime<chrono::Utc> = "2026-08-29T00:10:00Z".parse().unwrap();
+        let mut feed = FakeMovementFeed::with_entries(vec![
+            vec![entry_at(ORIGIN_DEPARTURE, "2026-08-29T00:01:00Z")],
+            vec![entry_at(ORIGIN_DEPARTURE, "2026-08-29T00:02:00Z")],
+        ]);
+        let reference = reference_with_one_pending(1, "WAT", "2026-08-28T18:32:00Z");
+        let mut state = ProcessorState::default();
+        run_once(&mut feed, &reference, &mut state, &TEST_STANOX_CRS, now)
+            .await
+            .unwrap();
+        state.confirm_batch();
+        assert_eq!(
+            state.batch_newest_received,
+            Some("2026-08-29T00:01:00Z".parse().unwrap())
+        );
+        run_once(&mut feed, &reference, &mut state, &TEST_STANOX_CRS, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.batch_newest_received,
+            Some("2026-08-29T00:02:00Z".parse().unwrap()),
+            "a redelivered movement still counts"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_later_empty_batch_clears_the_previous_newest_and_a_rollback_resets_it() {
+        let now: chrono::DateTime<chrono::Utc> = "2026-08-29T00:10:00Z".parse().unwrap();
+        let mut feed = FakeMovementFeed::with_entries(vec![
+            vec![entry_at(ORIGIN_DEPARTURE, "2026-08-29T00:01:00Z")],
+            vec![],
+            vec![entry_at(ORIGIN_DEPARTURE, "2026-08-29T00:02:00Z")],
+        ]);
+        let reference = reference_with_one_pending(1, "WAT", "2026-08-28T18:32:00Z");
+        let mut state = ProcessorState::default();
+        run_once(&mut feed, &reference, &mut state, &TEST_STANOX_CRS, now)
+            .await
+            .unwrap();
+        assert!(state.batch_newest_received.is_some());
+        state.confirm_batch();
+        run_once(&mut feed, &reference, &mut state, &TEST_STANOX_CRS, now)
+            .await
+            .unwrap();
+        assert_eq!(state.batch_newest_received, None, "the empty batch");
+        run_once(&mut feed, &reference, &mut state, &TEST_STANOX_CRS, now)
+            .await
+            .unwrap();
+        assert!(state.batch_newest_received.is_some());
+        state.roll_back_batch();
+        assert_eq!(state.batch_newest_received, None, "rolled back");
     }
 }
 
