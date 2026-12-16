@@ -27,6 +27,11 @@ pub(crate) const MIN_INTERVAL: Duration = Duration::from_secs(10);
 /// only user, so it never waits for a free connection in practice.
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The server-side `statement_timeout` of the UPSERT (`SET LOCAL`), a
+/// little under [`WRITE_TIMEOUT`] so the server gives up first and the
+/// connection goes back to the pool idle rather than busy.
+pub(crate) const STATEMENT_TIMEOUT: Duration = Duration::from_millis(1500);
+
 /// The `trust_consumer_errors_total` operation of a failed marker write.
 /// Not in `API_CALL_OPERATIONS`: the marker is best effort and must not
 /// trip `DistantSignalConsumerDbCallsFailing`.
@@ -74,6 +79,21 @@ impl Throttle {
         self.attempted = Some(pending);
         Some(pending)
     }
+}
+
+/// The main loop's step after each cycle: notes the batch's newest time and
+/// writes the marker through `write` if the throttle says it is due.
+/// Returns whether a write was attempted and what it returned. `write` is
+/// [`record_best_effort`] in production.
+pub(crate) async fn after_cycle(
+    throttle: &mut Throttle,
+    newest: Option<DateTime<Utc>>,
+    now: Instant,
+    write: impl AsyncFnOnce(DateTime<Utc>) -> bool,
+) -> Option<bool> {
+    throttle.note(newest);
+    let at = throttle.take_due(now)?;
+    Some(write(at).await)
 }
 
 /// Writes the marker once, bounded by [`WRITE_TIMEOUT`]. Returns whether it
@@ -185,6 +205,76 @@ mod tests {
 
     /// A marker write that fails is logged and counted, and returns
     /// `false` rather than an error.
+    /// The loop wiring (`after_cycle` after a real `run_cycle`): a batch
+    /// with a parsed message records its relay publish time; a second batch
+    /// inside the window is held back and flushed by a later quiet cycle;
+    /// and a failing write leaves the batch committed.
+    #[tokio::test]
+    async fn the_loop_records_holds_back_and_flushes_and_a_failed_write_leaves_the_batch_committed()
+    {
+        use crate::process::ProcessorState;
+        let published = |secs: i64| Utc::now() - chrono::Duration::seconds(secs);
+        let (t1, t2) = (published(30), published(20));
+        let entry = |at| movement_feed::FeedEntry {
+            payload: r#"[{"header":{"msg_type":"0002"},"body":{"train_id":"1"}}]"#.to_owned(),
+            received_at: Some(at),
+        };
+        let mut feed = crate::feed::FakeMovementFeed::with_entries(vec![
+            vec![entry(t1)],
+            vec![entry(t2)],
+            vec![],
+            vec![],
+        ]);
+        let reference = crate::process::Reference {
+            pending: Vec::new(),
+            by_train_uid: std::collections::HashMap::new(),
+            trains_id_by_tracked_train_id: std::collections::HashMap::new(),
+            destination_crs_by_trains_id: std::collections::HashMap::new(),
+        };
+        let table = std::sync::RwLock::new(crate::stanox_crs::StanoxCrsTable::default());
+        let mut state = ProcessorState::default();
+        let mut throttle = Throttle::default();
+        let t0 = Instant::now();
+        let written = std::cell::RefCell::new(Vec::new());
+        let mut step =
+            async |fail: bool, since: Duration, feed: &mut crate::feed::FakeMovementFeed| {
+                let outcome = crate::run_cycle(
+                    feed,
+                    &reference,
+                    &mut state,
+                    &table,
+                    &crate::sink::DB_OPERATIONS,
+                    async |_| Ok(Vec::new()),
+                )
+                .await;
+                assert_eq!(outcome, crate::Cycle::Committed);
+                after_cycle(
+                    &mut throttle,
+                    state.batch_newest_received,
+                    t0 + since,
+                    async |at| {
+                        written.borrow_mut().push(at);
+                        !fail
+                    },
+                )
+                .await
+            };
+
+        // The first batch records at once, though the write fails: the
+        // batch is committed regardless.
+        assert_eq!(step(true, Duration::ZERO, &mut feed).await, Some(false));
+        assert_eq!(feed.committed_count, 1);
+        // A second inside the window is held back ...
+        assert_eq!(step(false, Duration::from_secs(3), &mut feed).await, None);
+        // ... and flushed by a later cycle that saw nothing.
+        assert_eq!(step(false, Duration::from_secs(5), &mut feed).await, None);
+        assert_eq!(
+            step(false, Duration::from_secs(11), &mut feed).await,
+            Some(true)
+        );
+        assert_eq!(*written.borrow(), [t1, t2]);
+    }
+
     #[tokio::test]
     async fn a_failed_marker_write_is_counted_not_propagated() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();

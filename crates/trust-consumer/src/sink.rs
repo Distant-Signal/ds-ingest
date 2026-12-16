@@ -53,9 +53,17 @@ pub(crate) async fn record_freshness(
     pool: &PgPool,
     at: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<()> {
-    let mut conn = pool.acquire().await?;
-    ds_store::freshness::record_ingest(&mut conn, common::trust_feed::FRESHNESS_SOURCE, Some(at))
-        .await
+    // A transaction, so the server gives up too (`SET LOCAL
+    // statement_timeout`, which also bounds a wait on a row or table lock):
+    // dropping a timed-out future would leave the UPSERT running and its
+    // connection busy until the pool default of 60 s.
+    let mut tx = pool.begin().await?;
+    ds_runtime::pg::set_local_statement_timeout(&mut tx, crate::freshness::STATEMENT_TIMEOUT)
+        .await?;
+    ds_store::freshness::record_ingest(&mut tx, common::trust_feed::FRESHNESS_SOURCE, Some(at))
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// One destination for a batch's train events and forward signals.
@@ -827,5 +835,54 @@ mod db_tests {
             .await
             .unwrap();
         assert_eq!(read().await, first + chrono::Duration::seconds(5));
+    }
+
+    /// A timed-out marker write does not hold its connection: with another
+    /// session holding a conflicting table lock, the write fails on the
+    /// server's own `statement_timeout` (57014), and the pool's only
+    /// connection is then free for the next write.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with DATABASE_URL set and --ignored"]
+    async fn a_marker_write_blocked_on_a_lock_times_out_and_frees_its_connection() {
+        let holder_pool = fixture_pool().await;
+        let one = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url())
+            .await
+            .unwrap();
+        let at = chrono::Utc::now() - chrono::Duration::days(1);
+        // Make sure the row exists before the lock is taken.
+        record_freshness(&one, at).await.unwrap();
+
+        let mut holder = holder_pool.begin().await.unwrap();
+        // SHARE conflicts with the ROW EXCLUSIVE lock of an INSERT or UPDATE.
+        sqlx::query("LOCK TABLE ingest_freshness IN SHARE MODE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            record_freshness(&one, at),
+        )
+        .await
+        .expect("the server gives up before the test's own bound");
+        let err = blocked.expect_err("blocked behind the table lock");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let code = err
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|db| db.code().map(std::borrow::Cow::into_owned));
+        assert_eq!(code.as_deref(), Some("57014"), "{err:#}");
+        holder.rollback().await.unwrap();
+
+        // The single connection went back to the pool usable.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            record_freshness(&one, at),
+        )
+        .await
+        .expect("the connection is free again")
+        .unwrap();
     }
 }

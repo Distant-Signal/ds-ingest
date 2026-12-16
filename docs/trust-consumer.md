@@ -41,16 +41,40 @@ transaction, in the main loop (`freshness.rs`):
   role's `connection_limit` is 3 and the pool is 2; the loop is the pool's
   only user, so the marker never waits behind another connection.
 
+## What the marker means
+
+The time is when the relay PUBLISHED the entry (the stream id), not when
+the movement happened. After a relay or Kafka outage the catch-up
+republish reads as fresh while the movements in it are old (the relay lag
+alerts cover that). So the api and the panel mean "the TRUST feed is
+arriving at the consumer", not "the movements are current".
+
 ## Failure mode
 
-Best effort. A failed or timed out write is logged at `warn`
+The marker write is best effort once the consumer is running. A failed or
+timed out write is logged at `warn`
 ("failed to record the TRUST movements freshness marker") and counted in
 `distant_signal_trust_consumer_errors_total{operation="record_freshness"}`
 (registered at 0; deliberately not part of the `DbCallsFailing` operations).
 It never fails or rolls back the batch, never delays the `XACK` and is not
-retried inline: the next newer time carries the marker forward. If the
-role lacks the grant (the image deployed before ds-core v0.22.4's grants),
-every attempt fails this way, about one per 10 s, and nothing else changes.
+retried inline: the next newer time carries the marker forward. The UPSERT
+runs in its own short transaction with `SET LOCAL statement_timeout` of
+1.5 s (inside the 2 s bound on the whole write), so a lock wait ends on the
+server too and the connection returns to the pool idle.
+
+That policy only applies if the grant goes away AFTER startup. It does NOT
+make it safe to deploy this image before the grants. The schema gate
+(`ds_store::schema::wait_for_schema` in `connect_database`) is built from
+ds-core v0.22.4's `db-grants.yaml`, which gives `trust_consumer` SIU on
+`ingest_freshness`. A pod started without the grants waits in the gate, reading
+nothing, up to its deadline (15 minutes) and then exits non-zero and
+crash-loops. `trust-consumer` is a single Recreate pod, so TRUST processing
+stops, entries pile up pending in `movement-events`, and a long outage
+risks a MAXLEN trim (lost movements).
+
+Safe order: pin this image only in a chart that already carries the
+v0.22.4 grants AND whose pre-upgrade roles hook has run (ds-deploy chart 184,
+PR #195). Never pin it on an older chart.
 
 ## Metric
 

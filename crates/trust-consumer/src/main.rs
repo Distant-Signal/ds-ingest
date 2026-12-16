@@ -284,10 +284,13 @@ async fn run() -> anyhow::Result<()> {
         // them: a cycle that rolled back left `None` here, one whose write
         // succeeded (even if its XACK then failed) left the newest relay
         // publish time of its parsed entries. See `freshness`.
-        freshness.note(state.batch_newest_received);
-        if let Some(at) = freshness.take_due(std::time::Instant::now()) {
-            freshness::record_best_effort(&pool, at).await;
-        }
+        freshness::after_cycle(
+            &mut freshness,
+            state.batch_newest_received,
+            std::time::Instant::now(),
+            async |at| freshness::record_best_effort(&pool, at).await,
+        )
+        .await;
 
         if let Some(wait) = cycle_wait(&outcome, &mut cycle_failures) {
             // Nothing here waits on anything: `run_once` returns as soon as
