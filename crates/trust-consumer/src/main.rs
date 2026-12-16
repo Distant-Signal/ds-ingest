@@ -11,6 +11,7 @@
 mod config;
 mod eta;
 mod feed;
+mod freshness;
 mod matching;
 mod process;
 mod reads;
@@ -128,6 +129,7 @@ async fn run() -> anyhow::Result<()> {
     let pool = connect_database(&config, &progress).await?;
     let reads = reads::Reads { pool: &pool };
     sink::register_db_write_metrics();
+    freshness::register_metrics();
     let sink = DbSink { pool: pool.clone() };
     let operations = sink.operations();
 
@@ -194,6 +196,8 @@ async fn run() -> anyhow::Result<()> {
     reference_reload.succeeded();
     // Consecutive failed cycles; see `CYCLE_RETRY_BACKOFF`.
     let mut cycle_failures = ds_runtime::backoff::FailureStreak::new(CYCLE_RETRY_BACKOFF);
+    // The `trust-movements` freshness marker's write schedule (freshness.rs).
+    let mut freshness = freshness::Throttle::default();
 
     // SIGTERM is handled from here on: the cycle in flight finishes (write,
     // then XACK) and the loop stops (`movement_feed::shutdown`). Before
@@ -275,6 +279,15 @@ async fn run() -> anyhow::Result<()> {
                 break;
             }
         };
+
+        // Best effort, after the batch's write and XACK attempt and outside
+        // them: a cycle that rolled back left `None` here, one whose write
+        // succeeded (even if its XACK then failed) left the newest relay
+        // publish time of its parsed entries. See `freshness`.
+        freshness.note(state.batch_newest_received);
+        if let Some(at) = freshness.take_due(std::time::Instant::now()) {
+            freshness::record_best_effort(&pool, at).await;
+        }
 
         if let Some(wait) = cycle_wait(&outcome, &mut cycle_failures) {
             // Nothing here waits on anything: `run_once` returns as soon as
@@ -898,6 +911,75 @@ mod tests {
         let mut failures = ds_runtime::backoff::FailureStreak::new(CYCLE_RETRY_BACKOFF);
         let wait = cycle_wait(&outcome, &mut failures).unwrap();
         assert!(wait <= Duration::from_secs(1), "{wait:?}");
+    }
+
+    /// The freshness marker is best effort: a cycle whose write succeeded
+    /// commits and leaves the batch's newest relay publish time for the
+    /// marker, and a marker write that then fails (here Postgres is
+    /// unreachable) is only counted: the batch stays committed.
+    #[tokio::test]
+    async fn a_failing_marker_write_leaves_the_committed_batch_alone() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        freshness::register_metrics();
+        let published: chrono::DateTime<chrono::Utc> =
+            chrono::Utc::now() - chrono::Duration::seconds(30);
+        let mut feed = FakeMovementFeed::with_entries(vec![vec![movement_feed::FeedEntry {
+            payload: ORIGIN_DEPARTURE.to_owned(),
+            received_at: Some(published),
+        }]]);
+        let reference = one_pending_pin();
+        let mut state = process::ProcessorState::default();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(300))
+            .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+            .unwrap();
+
+        let outcome = run_cycle(
+            &mut feed,
+            &reference,
+            &mut state,
+            &TEST_STANOX_CRS,
+            &sink::DB_OPERATIONS,
+            async |_| Ok(Vec::new()),
+        )
+        .await;
+        assert_eq!(outcome, Cycle::Committed);
+        assert_eq!(state.batch_newest_received, Some(published));
+
+        let mut throttle = freshness::Throttle::default();
+        throttle.note(state.batch_newest_received);
+        let at = throttle.take_due(std::time::Instant::now()).unwrap();
+        assert!(!freshness::record_best_effort(&pool, at).await);
+
+        assert_eq!(feed.committed_count, 1, "the batch stays XACKed");
+        assert!(
+            handle.render().contains(
+                r#"distant_signal_trust_consumer_errors_total{operation="record_freshness"} 1"#
+            ),
+            "{}",
+            handle.render()
+        );
+    }
+
+    /// A failed write rolls the batch back, which leaves no marker time.
+    #[tokio::test]
+    async fn a_batch_whose_write_failed_leaves_no_marker_time() {
+        let mut feed = FakeMovementFeed::new(vec![vec![ORIGIN_DEPARTURE.to_string()]]);
+        let reference = one_pending_pin();
+        let mut state = process::ProcessorState::default();
+        let outcome = run_cycle(
+            &mut feed,
+            &reference,
+            &mut state,
+            &TEST_STANOX_CRS,
+            &sink::DB_OPERATIONS,
+            async |_| Err(anyhow::anyhow!("connection refused")),
+        )
+        .await;
+        assert_eq!(outcome, Cycle::Failed);
+        assert_eq!(state.batch_newest_received, None);
     }
 
     /// A cycle that saw nothing has no offset to advance, so it must not

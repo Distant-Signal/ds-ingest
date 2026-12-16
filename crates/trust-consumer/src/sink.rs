@@ -44,6 +44,20 @@ pub(crate) const DB_OPERATIONS: Operations = Operations {
     rejected: "rejected_by_db",
 };
 
+/// Records the `trust-movements` freshness marker at `at` (the newest time
+/// the relay published a parsed entry): `ingest_freshness.fetched_at`
+/// moves to `GREATEST(existing, at)`, so a replay or an older time never
+/// moves it back. On its own pooled connection, outside the batch
+/// transaction; see `freshness::record_best_effort` for the failure policy.
+pub(crate) async fn record_freshness(
+    pool: &PgPool,
+    at: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<()> {
+    let mut conn = pool.acquire().await?;
+    ds_store::freshness::record_ingest(&mut conn, common::trust_feed::FRESHNESS_SOURCE, Some(at))
+        .await
+}
+
 /// One destination for a batch's train events and forward signals.
 pub(crate) trait TrainEventSink {
     /// See [`Operations`].
@@ -778,5 +792,40 @@ mod db_tests {
     async fn an_empty_batch_writes_nothing() {
         let db = DbSink { pool: pool().await };
         assert_eq!(db.write(&[], &HashMap::new()).await.unwrap(), []);
+    }
+
+    /// The marker is recorded as the role under test (the `trust_consumer`
+    /// role in CI's per-service step, which the row policy pins to this one
+    /// source), and an older time, such as a replayed batch's, never moves
+    /// it back (`GREATEST`). Past times only, so the real clock in
+    /// `ingest-writer`'s RLS test still moves the row forward.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with DATABASE_URL set and --ignored"]
+    async fn the_marker_is_recorded_and_a_replayed_older_time_does_not_move_it_back() {
+        let pool = pool().await;
+        let at = |s: &str| s.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        let read = async || -> chrono::DateTime<chrono::Utc> {
+            sqlx::query_scalar("SELECT fetched_at FROM ingest_freshness WHERE source = $1")
+                .bind(common::trust_feed::FRESHNESS_SOURCE)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+
+        record_freshness(&pool, at("2026-01-01T00:00:10Z"))
+            .await
+            .unwrap();
+        let first = read().await;
+        assert!(first >= at("2026-01-01T00:00:10Z"), "{first}");
+        record_freshness(&pool, first + chrono::Duration::seconds(5))
+            .await
+            .unwrap();
+        assert_eq!(read().await, first + chrono::Duration::seconds(5));
+        // The replay: an older time is accepted and changes nothing.
+        record_freshness(&pool, first).await.unwrap();
+        record_freshness(&pool, at("2026-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(read().await, first + chrono::Duration::seconds(5));
     }
 }
