@@ -12,7 +12,9 @@ consumer group and writes Postgres directly.
   station (see the scope below). A Movement is never dropped for being
   unmapped: see "Unmapped locations".
 - ChangeOfOrigin, ChangeOfIdentity and unknown types: never.
-- Rows are never given a `raw_body`, and are deleted after
+- Rows are never given a `raw_body` (the table has no such column; the
+  train events this consumer writes for every train carry `{}` too: only
+  `trust-consumer` stores a pinned train's body, docs/trust-consumer.md), and are deleted after
   `TRUST_EVENT_BACKLOG_RETENTION_DAYS` (1 day in production).
 
 ## Scope: `TRUST_BACKLOG_ALL_STATIONS`

@@ -161,6 +161,21 @@ pub(crate) struct Config {
     /// suspect, without a rebuild.
     #[arg(long, env, default_value_t = true)]
     pub trust_timestamp_correction_enabled: bool,
+
+    /// Store the verbatim TRUST message body in
+    /// `train_movement_events.raw_body` for the events of a train a journey
+    /// leg is bound to (the `pinned` column of
+    /// `ingest_active_tracked_trains`, ds-core v0.22.6). Off by
+    /// default: every `raw_body` stays `{}`. Turn it on only after the
+    /// release carrying that column and the `raw_body` grant is deployed
+    /// (docs/trust-consumer.md, "Verbatim bodies of pinned trains").
+    #[arg(long, env, default_value_t = false)]
+    pub trust_capture_pinned_bodies: bool,
+
+    /// The largest body, in bytes, `TRUST_CAPTURE_PINNED_BODIES` stores; a
+    /// larger one stays `{}` and is counted as `oversized`.
+    #[arg(long, env, default_value_t = crate::body_capture::DEFAULT_MAX_BYTES)]
+    pub trust_raw_body_max_bytes: usize,
 }
 
 impl Config {
@@ -242,6 +257,32 @@ pub(crate) mod tests {
         );
         let empty = parse(&["--database-url", ""]).unwrap();
         assert!(empty.validate().is_err(), "an empty DATABASE_URL");
+    }
+
+    /// Capture is off by default, with a 16 KiB cap.
+    #[test]
+    fn pinned_body_capture_is_off_by_default() {
+        use clap::CommandFactory;
+        let config = parse(&[]).unwrap();
+        assert!(!config.trust_capture_pinned_bodies);
+        assert_eq!(config.trust_raw_body_max_bytes, 16 * 1024);
+        let on = parse(&["--trust-capture-pinned-bodies"]).unwrap();
+        assert!(on.trust_capture_pinned_bodies);
+        let env = |id: &str| {
+            Config::command()
+                .get_arguments()
+                .find(|arg| arg.get_id() == id)
+                .and_then(|arg| arg.get_env())
+                .map(|env| env.to_string_lossy().into_owned())
+        };
+        assert_eq!(
+            env("trust_capture_pinned_bodies").as_deref(),
+            Some("TRUST_CAPTURE_PINNED_BODIES")
+        );
+        assert_eq!(
+            env("trust_raw_body_max_bytes").as_deref(),
+            Some("TRUST_RAW_BODY_MAX_BYTES")
+        );
     }
 
     /// The names the chart sets (`DATABASE_URL`). Release D (ingest phase

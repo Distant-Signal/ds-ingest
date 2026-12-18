@@ -444,8 +444,8 @@ dependencies = [
 
 [[package]]
 name = "common"
-version = "0.22.4"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.4#094c871dad201060e61a272ae99a3b71f796e9ba"
+version = "0.22.6"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.6#946b2540b3fc06c5f552012da2cdf293f8402132"
 dependencies = [
  "anyhow",
  "chrono",
@@ -718,8 +718,8 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "ds-lines"
-version = "0.22.4"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.4#094c871dad201060e61a272ae99a3b71f796e9ba"
+version = "0.22.6"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.6#946b2540b3fc06c5f552012da2cdf293f8402132"
 dependencies = [
  "anyhow",
  "chrono",
@@ -728,8 +728,8 @@ dependencies = [
 
 [[package]]
 name = "ds-runtime"
-version = "0.22.4"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.4#094c871dad201060e61a272ae99a3b71f796e9ba"
+version = "0.22.6"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.6#946b2540b3fc06c5f552012da2cdf293f8402132"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -753,8 +753,8 @@ dependencies = [
 
 [[package]]
 name = "ds-store"
-version = "0.22.4"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.4#094c871dad201060e61a272ae99a3b71f796e9ba"
+version = "0.22.6"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.6#946b2540b3fc06c5f552012da2cdf293f8402132"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1171,8 +1171,8 @@ dependencies = [
 
 [[package]]
 name = "health-http"
-version = "0.22.4"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.4#094c871dad201060e61a272ae99a3b71f796e9ba"
+version = "0.22.6"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.6#946b2540b3fc06c5f552012da2cdf293f8402132"
 dependencies = [
  "axum",
  "ds-runtime",
@@ -1485,8 +1485,8 @@ dependencies = [
 
 [[package]]
 name = "ingest-stream"
-version = "0.22.4"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.4#094c871dad201060e61a272ae99a3b71f796e9ba"
+version = "0.22.6"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.6#946b2540b3fc06c5f552012da2cdf293f8402132"
 dependencies = [
  "chrono",
  "clap",
@@ -2518,8 +2518,8 @@ dependencies = [
 
 [[package]]
 name = "schedule-query"
-version = "0.22.4"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.4#094c871dad201060e61a272ae99a3b71f796e9ba"
+version = "0.22.6"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.6#946b2540b3fc06c5f552012da2cdf293f8402132"
 dependencies = [
  "chrono",
  "compact_str",
@@ -3460,8 +3460,8 @@ dependencies = [
 
 [[package]]
 name = "trust-schema"
-version = "0.22.4"
-source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.4#094c871dad201060e61a272ae99a3b71f796e9ba"
+version = "0.22.6"
+source = "git+https://github.com/Distant-Signal/ds-core?tag=v0.22.6#946b2540b3fc06c5f552012da2cdf293f8402132"
 dependencies = [
  "anyhow",
  "chrono",
