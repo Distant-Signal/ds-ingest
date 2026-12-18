@@ -8,6 +8,7 @@
 //! continuously rather than fetching on an interval), which is why it is
 //! not named `poller-trust`.
 
+mod body_capture;
 mod config;
 mod eta;
 mod feed;
@@ -169,6 +170,16 @@ async fn run() -> anyhow::Result<()> {
     // `run_once` call, not be rebuilt per cycle. See
     // `process::ProcessorState`'s docs.
     let mut state = process::ProcessorState::new(config.trust_timestamp_correction_enabled);
+    if config.trust_capture_pinned_bodies {
+        body_capture::register_metrics();
+        state.body_capture = Some(body_capture::BodyCapture::new(
+            config.trust_raw_body_max_bytes,
+        ));
+        tracing::info!(
+            max_bytes = config.trust_raw_body_max_bytes,
+            "storing the verbatim TRUST body of pinned trains"
+        );
+    }
 
     // PL-11: nothing is read from the feed until the first reference load
     // (the tracked trains, read from Postgres) has succeeded. Consuming
@@ -187,6 +198,7 @@ async fn run() -> anyhow::Result<()> {
     )
     .await;
     apply_loaded_reference(refs, &mut reference, &mut state);
+    reload_pinned_trains(&reads, &mut state).await;
     // Due `reload_interval` after a success; after a failure, on
     // TRACKED_TRAINS_RETRY's backoff. It used to be retried on every pass
     // of this loop while it failed: ~23.6k failed GETs in the 2026-10-01
@@ -213,6 +225,7 @@ async fn run() -> anyhow::Result<()> {
             match reads.tracked_trains().await {
                 Ok(refs) => {
                     apply_loaded_reference(refs, &mut reference, &mut state);
+                    reload_pinned_trains(&reads, &mut state).await;
                     reference_reload.succeeded();
                 }
                 Err(err) => {
@@ -397,6 +410,32 @@ fn cycle_wait(
     }
 }
 
+/// Refreshes the pinned set after a reference reload, when capture is on.
+/// A failed read keeps the previous set (an empty one at startup, so no body
+/// is stored until a read succeeds) and is counted and logged; it never
+/// holds up the reference or the batch. The usual cause is a database
+/// without the view's `pinned` column (the capture flag turned on before the
+/// ds-core release that adds it is deployed).
+async fn reload_pinned_trains(reads: &reads::Reads<'_>, state: &mut process::ProcessorState) {
+    let Some(capture) = state.body_capture.as_mut() else {
+        return;
+    };
+    match reads.pinned_trains().await {
+        Ok(pinned) => capture.set_pinned_trains(pinned),
+        Err(err) => {
+            tracing::error!(
+                error = ?err,
+                "failed to reload the pinned trains; keeping the previous set"
+            );
+            metrics::counter!(
+                ds_runtime::metrics::metric_name("trust_consumer_errors_total"),
+                "operation" => "reload_pinned_trains"
+            )
+            .increment(1);
+        }
+    }
+}
+
 /// First and largest retry delay for the startup reference load (PL-11):
 /// 1 s, doubling, capped at 30 s -- the same shape full-coverage-consumer
 /// uses for its own startup load.
@@ -572,7 +611,10 @@ where
                 delivery_count: None,
                 payload: events
                     .get(row.index)
-                    .and_then(|event| serde_json::to_string(event).ok())
+                    .and_then(|event| {
+                        // The TRUST body is not kept in a dead letter.
+                        serde_json::to_string(&body_capture::without_body(event)).ok()
+                    })
                     .unwrap_or_default(),
                 detail: format!(
                     "{} {} (constraint {}): {} [dedup_key {}]",

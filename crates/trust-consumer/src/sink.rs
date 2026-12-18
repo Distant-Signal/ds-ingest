@@ -108,6 +108,77 @@ pub(crate) fn register_db_write_metrics() {
     ds_store::writes::register(&[DB_WRITE_OPERATION]);
 }
 
+/// Gives a pinned train's event its body when the row already exists with
+/// `{}`. The backlog consumer writes the same movement for every train, with
+/// no body, and both inserts are `ON CONFLICT DO NOTHING`, so whichever
+/// consumer is first wins; this replaces only an empty `raw_body` (never one
+/// already stored), by the idempotent key, so a redelivery is a no-op.
+///
+/// Best effort, in its own savepoint: it needs the `raw_body` SELECT and
+/// UPDATE grant (ds-core v0.22.6), and a failure (the grant not applied yet)
+/// is logged and counted, never a failed batch. Events with an empty body
+/// (every unpinned one, so the whole batch when capture is off) make no
+/// statement at all.
+async fn repair_empty_bodies(
+    tx: &mut sqlx::PgConnection,
+    events: &[TrainMovementEventMessage],
+    trains_id_by_tracked_train_id: &HashMap<i64, i64>,
+) {
+    let empty = serde_json::json!({});
+    let mut trains_ids = Vec::new();
+    let mut dedup_keys = Vec::new();
+    let mut bodies = Vec::new();
+    for event in events.iter().filter(|event| event.raw_body != empty) {
+        let Some(&trains_id) = trains_id_by_tracked_train_id.get(&event.tracked_train_id) else {
+            continue;
+        };
+        trains_ids.push(trains_id);
+        dedup_keys.push(event.dedup_key.clone());
+        bodies.push(event.raw_body.clone());
+    }
+    if bodies.is_empty() {
+        return;
+    }
+    let result: anyhow::Result<u64> = async {
+        let mut savepoint = sqlx::Connection::begin(&mut *tx).await?;
+        let updated = sqlx::query(
+            "UPDATE train_movement_events m SET raw_body = v.body \
+             FROM unnest($1::bigint[], $2::text[], $3::jsonb[]) AS v(trains_id, dedup_key, body) \
+             WHERE m.trains_id = v.trains_id AND m.dedup_key = v.dedup_key \
+               AND m.raw_body = '{}'::jsonb",
+        )
+        .bind(&trains_ids)
+        .bind(&dedup_keys)
+        .bind(&bodies)
+        .execute(&mut *savepoint)
+        .await?
+        .rows_affected();
+        savepoint.commit().await?;
+        Ok(updated)
+    }
+    .await;
+    match result {
+        Ok(updated) => {
+            metrics::counter!(ds_runtime::metrics::metric_name(
+                "trust_consumer_raw_body_repaired_total"
+            ))
+            .increment(updated);
+        }
+        Err(err) => {
+            tracing::error!(
+                error = ?err,
+                "failed to store the TRUST bodies of pinned trains over existing empty ones; \
+                 the batch is written without them"
+            );
+            metrics::counter!(
+                ds_runtime::metrics::metric_name("trust_consumer_errors_total"),
+                "operation" => "raw_body_repair"
+            )
+            .increment(1);
+        }
+    }
+}
+
 /// The sink: straight into Postgres, as the `trust_consumer` role
 /// (D1). The events and their forward signals go in one transaction.
 pub(crate) struct DbSink {
@@ -138,6 +209,7 @@ impl TrainEventSink for DbSink {
                     )
                 })
                 .await?;
+            repair_empty_bodies(&mut tx, events, trains_id_by_tracked_train_id).await;
             tx.commit().await?;
             Ok(outcome)
         }
@@ -158,7 +230,7 @@ impl TrainEventSink for DbSink {
                 reason = %row.reason,
                 constraint = ?row.constraint,
                 message = %row.message,
-                event = ?events.get(row.index),
+                event = ?events.get(row.index).map(crate::body_capture::without_body),
                 "rejected train event for a data error; wrote the rest of its batch"
             );
         }
@@ -395,6 +467,98 @@ mod db_tests {
             .iter()
             .map(|row| format!("{row:?}").replace(tag, "TAG"))
             .collect()
+    }
+
+    /// A body of a pinned train: stored when the row is new, over the `{}`
+    /// the backlog consumer's copy of the same movement left (it may be
+    /// first), never over a stored body, and an empty body changes nothing;
+    /// a redelivery is still one row. Run as the `trust_consumer` role in
+    /// CI's per-service pass, so it also proves the role's `raw_body` grant.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with DATABASE_URL set and --ignored"]
+    async fn a_pinned_trains_body_is_stored_over_an_empty_one_and_never_over_a_stored_one() {
+        let fixtures = fixture_pool().await;
+        let fixture = Fixture::new(&fixtures, "b").await;
+        let pool = pool().await;
+        let db = DbSink { pool: pool.clone() };
+        let map = fixture.trains_id_by_tracked_train_id();
+        let body = |n: &str| serde_json::json!({"train_id": n, "timetable_variation": "3"});
+        let event = |key: &str, raw_body: serde_json::Value| TrainMovementEventMessage {
+            raw_body,
+            ..ds_store::test_support::fixture_event(
+                fixture.tracked_train_id,
+                &format!("{}-{key}", fixture.tag),
+            )
+        };
+        let stored = |key: &'static str| {
+            let fixtures = fixtures.clone();
+            let trains_id = fixture.trains_id;
+            let dedup_key = format!("{}-{key}", fixture.tag);
+            async move {
+                let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+                    "SELECT raw_body FROM train_movement_events \
+                     WHERE trains_id = $1 AND dedup_key = $2",
+                )
+                .bind(trains_id)
+                .bind(dedup_key)
+                .fetch_all(&fixtures)
+                .await
+                .unwrap();
+                assert_eq!(rows.len(), 1, "one row for {key}");
+                rows.into_iter().next().unwrap()
+            }
+        };
+
+        // The backlog consumer's copy of "late" and "kept" got there first,
+        // with no body (the writer role may insert; it is the same shape).
+        let writer = writer_pool().await;
+        for key in ["late", "kept", "plain"] {
+            sqlx::query(
+                "INSERT INTO train_movement_events (trains_id, dedup_key, msg_type, raw_body) \
+                 VALUES ($1, $2, '0003', '{}')",
+            )
+            .bind(fixture.trains_id)
+            .bind(format!("{}-{key}", fixture.tag))
+            .execute(&writer)
+            .await
+            .unwrap();
+        }
+        let first = vec![
+            event("fresh", body("fresh")),
+            event("late", body("late")),
+            event("plain", serde_json::json!({})),
+        ];
+        let rejected = db.write(&first, &map).await.unwrap();
+        assert_eq!(rejected.len(), 0, "{rejected:?}");
+        assert_eq!(stored("fresh").await, body("fresh"), "a new row");
+        assert_eq!(stored("late").await, body("late"), "over the empty copy");
+        assert_eq!(stored("plain").await, serde_json::json!({}), "unpinned");
+
+        // A stored body is kept: against a different one and an empty one,
+        // and the redelivery of the whole batch is idempotent.
+        let second = vec![
+            event("fresh", body("other")),
+            event("late", serde_json::json!({})),
+            event("plain", body("now-pinned")),
+        ];
+        let rejected = db.write(&second, &map).await.unwrap();
+        assert_eq!(rejected.len(), 0, "{rejected:?}");
+        let rejected = db.write(&first, &map).await.unwrap();
+        assert_eq!(rejected.len(), 0, "{rejected:?}");
+        assert_eq!(stored("fresh").await, body("fresh"));
+        assert_eq!(stored("late").await, body("late"));
+        // Written before the train was pinned: only an empty body is
+        // replaced, so a later event's body does fill it (the same
+        // movement redelivered after the pin), and nothing else changes.
+        assert_eq!(stored("plain").await, body("now-pinned"));
+        let rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM train_movement_events WHERE trains_id = $1")
+                .bind(fixture.trains_id)
+                .fetch_one(&fixtures)
+                .await
+                .unwrap();
+        assert_eq!(rows, 4, "fresh, late, kept (never redelivered), plain");
+        fixture.cleanup(&fixtures).await;
     }
 
     /// Plan 3b.3: a batch through the sink leaves the same movements,
@@ -730,6 +894,118 @@ mod db_tests {
         .await
         .unwrap();
         assert_eq!((table, trains_id, user_id), (false, true, false));
+    }
+
+    /// DS-980: the `trust_consumer` role may update `raw_body` of
+    /// `train_movement_events` and nothing else on it (no other column, no
+    /// DELETE). Checked as that role (CI's per-service step); any other role
+    /// skips.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with DATABASE_URL set and --ignored"]
+    async fn the_trust_consumer_role_may_update_only_raw_body_of_the_movements() {
+        let pool = pool().await;
+        let user: String = sqlx::query_scalar("SELECT current_user::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if !user.contains("trust_consumer") {
+            eprintln!("running as {user}, not the trust_consumer role: skipped");
+            return;
+        }
+        let column = |name: &'static str, privilege: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT has_column_privilege('train_movement_events', $1, $2)",
+                )
+                .bind(name)
+                .bind(privilege)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert!(column("raw_body", "UPDATE").await);
+        assert!(column("raw_body", "SELECT").await);
+        for other in ["msg_type", "dedup_key", "trains_id", "actual_timestamp"] {
+            assert!(!column(other, "UPDATE").await, "UPDATE on {other}");
+        }
+        let delete: bool =
+            sqlx::query_scalar("SELECT has_table_privilege('train_movement_events', 'DELETE')")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!delete);
+    }
+
+    /// The pinned read (`reads::pinned_trains`) as the role under test: the
+    /// `reads::` DB tests are skipped in CI's per-service pass (they create
+    /// databases), so this is where the narrow role runs it. A train a
+    /// journey leg is bound to is listed, one that is only tracked is not.
+    #[tokio::test]
+    #[ignore = "requires a live database; run with DATABASE_URL set and --ignored"]
+    async fn the_pinned_read_works_as_the_trust_consumer_role() {
+        let fixtures = fixture_pool().await;
+        let tag = format!("pinread{}", chrono::Utc::now().timestamp_micros());
+        let user_id = format!("{tag}-user");
+        let today = chrono::Utc::now().date_naive();
+        ds_store::test_support::seed_user(&fixtures, &user_id).await;
+        let mut trains = Vec::new();
+        let mut subscriptions = Vec::new();
+        for n in 0..2 {
+            let trains_id =
+                ds_store::trains::find_or_create_train(&fixtures, &format!("{tag}U{n}"), today)
+                    .await
+                    .unwrap();
+            let subscription = ds_store::test_support::seed_backlog_candidate_pin(
+                &fixtures,
+                &user_id,
+                today,
+                Some("EUS"),
+                Some(chrono::Utc::now()),
+                "schedule_matched",
+                Some(trains_id),
+            )
+            .await;
+            trains.push(trains_id);
+            subscriptions.push(subscription);
+        }
+        let journey: i64 =
+            sqlx::query_scalar("INSERT INTO journeys (user_id) VALUES ($1) RETURNING id")
+                .bind(&user_id)
+                .fetch_one(&fixtures)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO journey_legs (journey_id, leg_order, service_date, train_subscription_id) \
+             VALUES ($1, 1, $2, $3)",
+        )
+        .bind(journey)
+        .bind(today)
+        .bind(subscriptions[0])
+        .execute(&fixtures)
+        .await
+        .unwrap();
+
+        let pool = pool().await;
+        let pinned = crate::reads::Reads { pool: &pool }.pinned_trains().await;
+
+        sqlx::query("DELETE FROM journeys WHERE id = $1")
+            .bind(journey)
+            .execute(&fixtures)
+            .await
+            .unwrap();
+        ds_store::test_support::cleanup_user(&fixtures, &user_id).await;
+        for trains_id in &trains {
+            sqlx::query("DELETE FROM trains WHERE id = $1")
+                .bind(trains_id)
+                .execute(&fixtures)
+                .await
+                .unwrap();
+        }
+        let pinned = pinned.unwrap();
+        assert!(pinned.contains(&trains[0]), "{pinned:?}");
+        assert!(!pinned.contains(&trains[1]), "{pinned:?}");
     }
 
     /// Decided 2026-10-08: the `trust_consumer` role only reads `trains`

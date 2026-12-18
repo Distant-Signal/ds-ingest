@@ -112,10 +112,13 @@
 //! Two smaller, deliberate consequences of shapes fixed in earlier tasks,
 //! noted here so they aren't mistaken for oversights:
 //!
-//! - `raw_body` is always `serde_json::json!({})`. `schema::parse_envelope`
-//!   deserializes each envelope's body into a typed struct and drops the
-//!   original `serde_json::Value`, so there is no raw body left to forward
-//!   by the time a message reaches this module.
+//! - `raw_body` is `serde_json::json!({})` unless `TRUST_CAPTURE_PINNED_BODIES`
+//!   is on and the event's train is pinned by a journey leg.
+//!   `schema::parse_envelope` deserializes each envelope's body into a typed
+//!   struct and drops the original `serde_json::Value`, so a message no
+//!   longer has its body by the time it reaches this module; `body_capture`
+//!   re-reads the entry's payload for a pinned train's events only
+//!   (docs/trust-consumer.md, "Verbatim bodies of pinned trains").
 //! - `eta::propagate_eta` is not called. It only ever returns `Some` when
 //!   given a `remaining_scheduled` timestamp, and this crate has no
 //!   calling-point schedule to supply one until a future CIF-backed pass --
@@ -323,6 +326,11 @@ pub(crate) struct ProcessorState {
     /// value, so its signature stays as it is.
     pub batch_newest_received: Option<chrono::DateTime<chrono::Utc>>,
 
+    /// `Some` only when `TRUST_CAPTURE_PINNED_BODIES` is on: the pinned
+    /// trains whose events get their verbatim TRUST body (`body_capture`).
+    /// `None` leaves every `raw_body` at `{}`, as before.
+    pub body_capture: Option<crate::body_capture::BodyCapture>,
+
     /// Undo log for every mutation the CURRENT, not-yet-confirmed batch has
     /// made to the four maps above -- finding #4's fix. Appended to by the
     /// journaled mutators below (which are the only way `process_message`
@@ -386,6 +394,7 @@ impl Default for ProcessorState {
             activation_matched_awaiting_movement: HashSet::new(),
             trust_timestamp_correction_enabled: true,
             batch_newest_received: None,
+            body_capture: None,
             journal: Vec::new(),
         }
     }
@@ -1111,7 +1120,10 @@ pub(crate) async fn run_once<F: MovementFeed + movement_feed::DeadLetterSink>(
         if !messages.is_empty() {
             state.batch_newest_received = state.batch_newest_received.max(Some(received_at));
         }
-        for message in messages {
+        let message_count = messages.len();
+        // Re-read only when one of this entry's events is pinned.
+        let mut payload = crate::body_capture::EntryPayload::new(&raw);
+        for (message_index, message) in messages.into_iter().enumerate() {
             // Metrics recording, not a change to this function's return
             // value or any behavior the 25 existing tests in this module
             // assert on -- the same "tolerated side effect inside an
@@ -1133,7 +1145,20 @@ pub(crate) async fn run_once<F: MovementFeed + movement_feed::DeadLetterSink>(
             // The counter still counts events, not messages, so it stays
             // directly comparable with `trust_consumer_events_received_total`
             // in the same way it always was.
-            for event in process_message(&message, reference, state, stanox_crs, received_at) {
+            let mut message_events =
+                process_message(&message, reference, state, stanox_crs, received_at);
+            if let Some(capture) = &state.body_capture {
+                crate::body_capture::attach(
+                    capture,
+                    &mut payload,
+                    message_index,
+                    message_count,
+                    msg_type_label(&message),
+                    &reference.trains_id_by_tracked_train_id,
+                    &mut message_events,
+                );
+            }
+            for event in message_events {
                 metrics::counter!(ds_runtime::metrics::metric_name(
                     "trust_consumer_events_matched_total"
                 ))
@@ -4599,6 +4624,152 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(second_events[0].resolved_train_id, None);
+    }
+
+    // --- The verbatim body of a pinned train's events (`body_capture`) ---
+
+    const PIN_ACTIVATION: &str = r#"[{"header":{"msg_type":"0001"},"body":{
+        "train_id":"221832406","train_uid":"C88888","toc_id":"SW",
+        "train_service_code":"22345000","schedule_wtt_id":"WTT1",
+        "schedule_start_date":"2026-08-28","schedule_end_date":"2026-08-28"
+    }}]"#;
+    const PIN_ARRIVAL: &str = r#"{"header":{"msg_type":"0003","user_id":"hdr-only"},"body":{
+        "train_id":"221832406","event_type":"ARRIVAL","timetable_variation":"3",
+        "planned_timestamp":"1787946600000","actual_timestamp":"1787946780000",
+        "loc_stanox":"86031","variation_status":"LATE"
+    }}"#;
+
+    /// Subscription 1 runs train 77 (tracked 2 runs train 88), both
+    /// attributed to `221832406` through the activation fast path.
+    async fn run_pin_arrival(
+        pinned: &[i64],
+        max_bytes: usize,
+        arrival: &str,
+    ) -> Vec<common::TrainMovementEventMessage> {
+        let mut reference = Reference {
+            pending: Vec::new(),
+            by_train_uid: HashMap::new(),
+            trains_id_by_tracked_train_id: HashMap::from([(1, 77), (2, 88)]),
+            destination_crs_by_trains_id: HashMap::new(),
+        };
+        reference
+            .by_train_uid
+            .insert("C88888".to_string(), vec![sharing(1), sharing(2)]);
+        let mut state = ProcessorState::default();
+        let mut capture = crate::body_capture::BodyCapture::new(max_bytes);
+        capture.set_pinned_trains(pinned.iter().copied().collect());
+        state.body_capture = Some(capture);
+        let mut feed = FakeMovementFeed::new(vec![
+            vec![PIN_ACTIVATION.to_string()],
+            vec![arrival.to_string()],
+        ]);
+        for _ in 0..2 {
+            let events = run_once(
+                &mut feed,
+                &reference,
+                &mut state,
+                &TEST_STANOX_CRS,
+                test_received_at(),
+            )
+            .await
+            .unwrap();
+            if !events.is_empty() {
+                return events;
+            }
+        }
+        unreachable!("the arrival produced no events")
+    }
+
+    #[tokio::test]
+    async fn a_pinned_trains_event_carries_the_verbatim_body_and_an_unpinned_one_does_not() {
+        let events = run_pin_arrival(&[77], 16384, PIN_ARRIVAL).await;
+        assert_eq!(events.len(), 2);
+        let by_id = |id: i64| events.iter().find(|e| e.tracked_train_id == id).unwrap();
+        let expected: serde_json::Value =
+            serde_json::from_str::<serde_json::Value>(PIN_ARRIVAL).unwrap()["body"].clone();
+        assert_eq!(by_id(1).raw_body, expected);
+        assert_eq!(by_id(1).raw_body["timetable_variation"], "3");
+        assert!(
+            !by_id(1).raw_body.to_string().contains("hdr-only"),
+            "no header"
+        );
+        assert_eq!(
+            by_id(2).raw_body,
+            serde_json::json!({}),
+            "train 88 is unpinned"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_body_and_an_unmapped_payload_fall_back_to_empty() {
+        let events = run_pin_arrival(&[77], 20, PIN_ARRIVAL).await;
+        assert!(events.iter().all(|e| e.raw_body == serde_json::json!({})));
+        // Two envelopes, one of which the parser drops (no `train_id`): the
+        // lists do not line up, so no body is guessed.
+        let two = format!(r#"[{PIN_ARRIVAL},{{"header":{{"msg_type":"0003"}},"body":{{}}}}]"#);
+        let events = run_pin_arrival(&[77], 16384, &two).await;
+        assert!(!events.is_empty());
+        assert!(events.iter().all(|e| e.raw_body == serde_json::json!({})));
+        // The failed envelope comes BEFORE the pinned one: the parser keeps
+        // one message, whose body must not be read from the first envelope.
+        let before = format!(
+            r#"[{{"header":{{"msg_type":"0003"}},"body":{{"train_id":"WRONGBODY"}}}},{PIN_ARRIVAL}]"#
+        );
+        let events = run_pin_arrival(&[77], 16384, &before).await;
+        assert!(!events.is_empty());
+        assert!(events.iter().all(|e| e.raw_body == serde_json::json!({})));
+    }
+
+    #[tokio::test]
+    async fn capture_changes_no_dedup_key_and_is_off_without_a_capture() {
+        let with = run_pin_arrival(&[77], 16384, PIN_ARRIVAL).await;
+        let without = run_pin_arrival(&[], 16384, PIN_ARRIVAL).await;
+        let keys = |events: &[common::TrainMovementEventMessage]| {
+            let mut keys: Vec<_> = events
+                .iter()
+                .map(|e| (e.tracked_train_id, e.dedup_key.clone()))
+                .collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&with), keys(&without));
+        assert!(without.iter().all(|e| e.raw_body == serde_json::json!({})));
+
+        // No capture configured at all (the default): every body is `{}`.
+        let mut reference = Reference {
+            pending: Vec::new(),
+            by_train_uid: HashMap::new(),
+            trains_id_by_tracked_train_id: HashMap::from([(1, 77)]),
+            destination_crs_by_trains_id: HashMap::new(),
+        };
+        reference
+            .by_train_uid
+            .insert("C88888".to_string(), vec![sharing(1)]);
+        let mut state = ProcessorState::default();
+        assert!(state.body_capture.is_none());
+        let mut feed = FakeMovementFeed::new(vec![
+            vec![PIN_ACTIVATION.to_string()],
+            vec![PIN_ARRIVAL.to_string()],
+        ]);
+        run_once(
+            &mut feed,
+            &reference,
+            &mut state,
+            &TEST_STANOX_CRS,
+            test_received_at(),
+        )
+        .await
+        .unwrap();
+        let events = run_once(
+            &mut feed,
+            &reference,
+            &mut state,
+            &TEST_STANOX_CRS,
+            test_received_at(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(events[0].raw_body, serde_json::json!({}));
     }
 
     // --- Notifier-forwarding queue write side (Task 17) ---
