@@ -104,6 +104,32 @@ use stats::current_rail_service_date;
 #[cfg(test)]
 use day::dispatch_message;
 
+/// jemalloc, not glibc malloc (DS-1018, as ingest-writer). Every population
+/// reload and stats write allocates and frees a lot at once, and glibc
+/// likely keeps those pages (in production, 10 thread arenas of about
+/// 60 MiB and a 245 MiB heap, 854 MiB resident against a 1 GiB limit; the
+/// live share was not measured). jemalloc purges freed pages back to the
+/// OS ([`MALLOC_CONF`]).
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// jemalloc's options, which it reads from this symbol when it starts: a
+/// background thread purges unused pages (without it, purging only happens
+/// when memory is allocated or freed), about a second after they are freed
+/// (`dirty_decay_ms`), skipping the lazy `MADV_FREE` stage
+/// (`muzzy_decay_ms:0`), which would still count in the pod's RSS.
+/// `_RJEM_MALLOC_CONF` in the environment still overrides it.
+#[expect(
+    unsafe_code,
+    reason = "jemalloc reads its options from an exported C symbol"
+)]
+// SAFETY: a NUL-terminated byte string with 'static lifetime that nothing
+// writes; jemalloc only reads it, as the `const char *` its
+// `_rjem_malloc_conf` (tikv-jemalloc-sys' prefixed `malloc_conf`) is. No
+// other symbol in the binary has this name.
+#[unsafe(export_name = "_rjem_malloc_conf")]
+static MALLOC_CONF: &[u8; 60] = b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0\0";
+
 /// What `--print-config-defaults` prints (`ds_runtime::service_args`).
 fn config_defaults() -> ds_runtime::service_args::ConfigDefaults {
     ds_runtime::service_args::ConfigDefaults::for_config::<Config>("full-coverage-consumer")

@@ -61,6 +61,15 @@ back at each rail-day rollover. That was accepted on 2026-10-02: the
 resource target is about 650 MiB, the chart requests 640Mi, and the limit
 stays 1Gi.
 
+**Allocator (DS-1018).** By December 2026 the working set cycled around 730 to
+850 MiB, with a resident peak of 950 MiB, and did not fall when the day's state
+was dropped or the population halved. The memory was in glibc's heap and thread
+arenas. The likely cause is that glibc kept freed pages there, but how much of
+it was live was not measured. The binary now uses jemalloc with a background
+purge thread, as `ingest-writer` does. A working set that still climbs after
+that release would disprove this and point to held state. The figures above
+were measured with glibc; re-measure after the release.
+
 `/healthz` keeps beating throughout startup. A long wait for `api` is
 therefore not restarted by the liveness probe; `full_coverage_consumer_startup_complete`
 reports it instead.

@@ -958,6 +958,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tikv-jemallocator",
  "tokio",
  "tracing",
  "trust-schema",
