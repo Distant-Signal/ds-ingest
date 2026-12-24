@@ -16,6 +16,10 @@ all-features = true
 # which GitHub-hosted CI can reach.
 version = 2
 yanked = "deny"
+# Set explicitly: by default cargo-deny fails an unsound advisory only on a
+# direct dependency, and from 0.22 does the same for unmaintained ones.
+unsound = "all"
+unmaintained = "all"
 # Each ignore needs a reason and a `# expires YYYY-MM-DD` date (ci's
 # check-deny-ignores.py step fails an undated or expired one).
 ignore = [
