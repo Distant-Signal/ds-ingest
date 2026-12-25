@@ -69,6 +69,7 @@
 use std::collections::HashMap;
 
 use chrono::NaiveDate;
+use common::time::Day;
 use trust_schema::schema::TrustMessage;
 
 use crate::crs_index::StationScope;
@@ -240,7 +241,7 @@ pub(crate) fn process_message(
     // rule `trust-consumer` uses), not from `today`, so a redelivery across
     // 02:00 London or the other consumer's copy of the event keys the same.
     // `today` is only the fallback for a message with no usable date.
-    let event_date = trust_schema::dedup::event_date(message, today);
+    let event_date = trust_schema::dedup::event_date(message, Day::from(today));
     match message {
         TrustMessage::Activation(activation) => {
             // `schedule_start_date` is the CIF schedule's own multi-month

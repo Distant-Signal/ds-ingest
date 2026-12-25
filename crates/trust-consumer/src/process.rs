@@ -129,6 +129,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDate;
 
+use common::time::{Day, Instant};
 use trust_schema::journey::DerivedState;
 use trust_schema::schema::TrustMessage;
 
@@ -1704,12 +1705,7 @@ fn process_message(
                 Some(&movement.event_type),
                 movement.loc_stanox.as_deref(),
                 movement.planned_timestamp.as_deref(),
-                // PL-3: the message's own date, so a redelivery across
-                // 02:00 or trust-backlog-consumer's copy keys the same.
-                trust_schema::dedup::event_date(
-                    message,
-                    common::rail_day::current_rail_day(received_at),
-                ),
+                key_date(message, received_at),
             );
 
             tracked_train_ids
@@ -1785,12 +1781,7 @@ fn process_message(
                 None,
                 None,
                 cancellation.canx_timestamp.as_deref(),
-                // PL-3: the message's own date, so a redelivery across
-                // 02:00 or trust-backlog-consumer's copy keys the same.
-                trust_schema::dedup::event_date(
-                    message,
-                    common::rail_day::current_rail_day(received_at),
-                ),
+                key_date(message, received_at),
             );
 
             // TRUST's confirmed `canx_timestamp` is the time the
@@ -1879,12 +1870,7 @@ fn process_message(
                 None,
                 None,
                 reinstatement.reinstatement_timestamp.as_deref(),
-                // PL-3: the message's own date, so a redelivery across
-                // 02:00 or trust-backlog-consumer's copy keys the same.
-                trust_schema::dedup::event_date(
-                    message,
-                    common::rail_day::current_rail_day(received_at),
-                ),
+                key_date(message, received_at),
             );
 
             // When the reinstatement happened, guarded and corrected exactly
@@ -1967,6 +1953,14 @@ fn process_message(
     }
 }
 
+/// The date in a message's `dedup_key`. PL-3: the message's own, so a
+/// redelivery across 02:00 or trust-backlog-consumer's copy keys the same.
+/// `received_at` is this service's clock, always inside [`Instant`]'s range.
+fn key_date(message: &TrustMessage, received_at: chrono::DateTime<chrono::Utc>) -> Day {
+    let rail_day = common::local_time::current_rail_day(Instant::from(received_at));
+    trust_schema::dedup::event_date(message, rail_day)
+}
+
 /// `0006`/`0007` are recorded, not interpreted. Neither `journey` nor any
 /// other module in this crate has a confirmed derivation rule for a change
 /// of origin or of identity, and both message shapes carry nothing but a
@@ -1996,7 +1990,7 @@ fn passthrough_event(
         None,
         None,
         None,
-        trust_schema::dedup::event_date(message, common::rail_day::current_rail_day(received_at)),
+        key_date(message, received_at),
     );
     tracked_train_ids
         .iter()

@@ -11,7 +11,8 @@ anyhow = "1.0.104"
 async-trait = "0.1.92"
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.6", features = ["derive", "env"] }
-common = { workspace = true, features = ["default"] }
+# `chrono-compat`: `trust-schema` takes `common::time`'s dates.
+common = { workspace = true, features = ["chrono-compat", "default"] }
 ds-runtime = { workspace = true, features = ["default"] }
 dotenvy = "0.15.7"
 # The DB sink (ingest architecture plan 3b.3, D1) and the reads (plan 4.4):
