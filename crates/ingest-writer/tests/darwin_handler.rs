@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use common::darwin::{Batch, CallKey, Platform, ScheduleCall, ScheduleFields, Service, StatusCall};
+use common::time::Instant;
 use ingest_stream::{Envelope, Handled, Handler, SchemaId, StreamEntry};
 use ingest_writer::handlers::registry;
 use ingest_writer::stream::{StreamSpec, WriterHandler};
@@ -83,7 +84,7 @@ fn entry(key: &str, batch: &Batch) -> StreamEntry {
             SchemaId::new(common::darwin::SCHEMA, 1).unwrap(),
             "test/pod",
             format!("{}:test-{key}", common::darwin::SCHEMA),
-            Utc::now(),
+            Instant::now(),
             batch,
         )
         .unwrap(),

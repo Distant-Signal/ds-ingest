@@ -69,7 +69,7 @@ impl Db {
                 SchemaId::new(common::tfl_routes::SCHEMA, 1).unwrap(),
                 "test/pod",
                 format!("{}:{}{key}", common::tfl_routes::SCHEMA, self.prefix),
-                produced_at,
+                produced_at.into(),
                 &routes,
             )
             .unwrap(),

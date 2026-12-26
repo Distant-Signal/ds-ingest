@@ -50,13 +50,17 @@ fn part_entry_on(
     index: PartIndex,
     at: DateTime<Utc>,
 ) -> StreamEntry {
-    let batch = format!("{tag}/{}/{}", format_produced_at(at), part.rows.kind());
+    let batch = format!(
+        "{tag}/{}/{}",
+        format_produced_at(at.into()),
+        part.rows.kind()
+    );
     let schema = SchemaId::new("transit-timetable", 1).unwrap();
     let key = Envelope::snapshot_key(&schema, &batch, index.part, index.parts);
     StreamEntry {
         stream: stream.to_owned(),
         id: "1-0".to_owned(),
-        envelope: Envelope::new(schema, "test/pod", key, at, part)
+        envelope: Envelope::new(schema, "test/pod", key, at.into(), part)
             .unwrap()
             .with_batch(BatchPart {
                 batch,
@@ -85,9 +89,9 @@ fn commit_entry_on(
             "test/pod",
             format!(
                 "transit-timetable-commit:{tag}/{}:1/1",
-                format_produced_at(at)
+                format_produced_at(at.into())
             ),
-            at,
+            at.into(),
             commit,
         )
         .unwrap(),
