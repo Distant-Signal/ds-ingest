@@ -31,7 +31,9 @@ chrono = "0.4.44"
 clap = { version = "4.6.1", features = ["derive", "env"] }
 # `redis`: the bounded Redis connection and the ACL-user URL for the stream
 # consumers (plan 3a.3).
-common = { workspace = true, features = ["default", "postgres", "redis"] }
+# `chrono-compat`: `observed.rs` hands ingest-stream's times to ds-store and
+# common's rows, which still take chrono's.
+common = { workspace = true, features = ["chrono-compat", "default", "postgres", "redis"] }
 # The line catalogue, embedded (`--lines-dir` defaults to it).
 ds-lines = { workspace = true }
 ds-runtime = { workspace = true, features = ["default", "postgres", "redis"] }

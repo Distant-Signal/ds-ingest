@@ -189,7 +189,7 @@ impl Db {
         StreamEntry {
             stream: TEST_STREAM.stream.to_owned(),
             id: "1-0".to_owned(),
-            envelope: Envelope::new(schema, "test/pod", key, produced_at, payload).unwrap(),
+            envelope: Envelope::new(schema, "test/pod", key, produced_at.into(), payload).unwrap(),
         }
     }
 

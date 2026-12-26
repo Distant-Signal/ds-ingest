@@ -483,19 +483,19 @@ mod tests {
     /// tomorrow in Dublin.
     #[test]
     fn the_history_cutoff_counts_back_from_dublins_date() {
-        let summer_night: chrono::DateTime<Utc> = "2026-07-01T23:30:00Z".parse().unwrap();
+        let summer_night: chrono::DateTime<chrono::Utc> = "2026-07-01T23:30:00Z".parse().unwrap();
         assert_eq!(
             history_cutoff(summer_night, 14),
             chrono::NaiveDate::from_ymd_opt(2026, 6, 18).unwrap()
         );
-        let winter_night: chrono::DateTime<Utc> = "2026-12-01T23:30:00Z".parse().unwrap();
+        let winter_night: chrono::DateTime<chrono::Utc> = "2026-12-01T23:30:00Z".parse().unwrap();
         assert_eq!(
             history_cutoff(winter_night, 14),
             chrono::NaiveDate::from_ymd_opt(2026, 11, 17).unwrap()
         );
     }
 
-    use chrono::Utc;
+    use common::time::Instant;
     use ingest_stream::{Envelope, SchemaId};
 
     /// Forced rows are counted per table, and an ordinary prune exports
@@ -545,7 +545,7 @@ mod tests {
 
     #[test]
     fn the_journey_hold_cutoff_is_the_hard_bound_or_off() {
-        let now: chrono::DateTime<Utc> = "2026-12-01T12:00:00Z".parse().unwrap();
+        let now: chrono::DateTime<chrono::Utc> = "2026-12-01T12:00:00Z".parse().unwrap();
         let tracked = history_cutoff(now, 30);
         assert_eq!(
             journey_hold_cutoff(now, tracked, 600),
@@ -625,7 +625,7 @@ mod tests {
                 SchemaId::new(schema, 1).unwrap(),
                 "test/pod",
                 format!("{schema}:b:1/1"),
-                Utc::now(),
+                Instant::now(),
                 body,
             )
             .unwrap(),

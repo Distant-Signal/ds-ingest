@@ -318,7 +318,7 @@ impl SchemaHandler for Situations {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use common::time::Instant;
     use common::transit::{Direction, StopKind, TransitPattern, TransitPatternStop, TransitStop};
     use ingest_stream::{Envelope, SchemaId, streams};
 
@@ -340,7 +340,7 @@ mod tests {
                 SchemaId::new("transit-timetable", 1).unwrap(),
                 "test/pod",
                 "transit-timetable:b/stops:1/1",
-                Utc::now(),
+                Instant::now(),
                 body,
             )
             .unwrap(),

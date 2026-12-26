@@ -18,7 +18,7 @@
 //! `DistantSignalFullCoverageWindowStatsStalled` watches) counts window rows
 //! once the snapshot carrying them is written.
 
-use chrono::{DateTime, Utc};
+use common::time::Instant;
 use common::{FullCoverageLineStatsRow, FullCoverageWindowStatsRow, StationFullCoverageSample};
 use ingest_stream::SchemaId;
 use ingest_stream::envelope::EnvelopeError;
@@ -81,7 +81,7 @@ impl StatsSink {
     /// XADDs one stats write as one snapshot at `produced_at`. Never waits
     /// for the XADD and never fails the write: an encoding failure is
     /// logged (and counted as `oversize` when it is one).
-    pub(crate) async fn produce(&self, produced_at: DateTime<Utc>, outputs: &StatsOutputs<'_>) {
+    pub(crate) async fn produce(&self, produced_at: Instant, outputs: &StatsOutputs<'_>) {
         let snapshot = match encode(&self.stream, produced_at, outputs) {
             Ok(snapshot) if snapshot.is_empty() => return,
             Ok(snapshot) => snapshot,
@@ -116,7 +116,7 @@ impl StatsSink {
 /// One stats write as a snapshot of up to three schemas.
 fn encode(
     stream: &SnapshotProducer,
-    produced_at: DateTime<Utc>,
+    produced_at: Instant,
     outputs: &StatsOutputs<'_>,
 ) -> Result<Snapshot, EnvelopeError> {
     let mut snapshot = Snapshot::new();
@@ -173,11 +173,11 @@ mod tests {
         .unwrap()
     }
 
-    fn station(crs: &str, at: DateTime<Utc>) -> StationFullCoverageSample {
+    fn station(crs: &str, at: Instant) -> StationFullCoverageSample {
         StationFullCoverageSample {
             crs: crs.to_owned(),
             operator: "SW".to_owned(),
-            resolved_at: at,
+            resolved_at: at.into(),
             stats: common::SampleStats {
                 total: 2,
                 delayed: 1,
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn a_stats_write_is_one_snapshot_of_its_outputs_at_its_time() {
-        let at: DateTime<Utc> = "2026-10-08T12:00:00Z".parse().unwrap();
+        let at: Instant = "2026-10-08T12:00:00Z".parse().unwrap();
         let lines: Vec<_> = (0..150).map(|i| line(&format!("line-{i}"))).collect();
         let stations = [station("WAT", at)];
         let snapshot = encode(
@@ -247,7 +247,7 @@ mod tests {
         let sink = StatsSink {
             stream: producer(&redis_url, &stream),
         };
-        let at: DateTime<Utc> = "2026-10-08T12:00:00.500Z".parse().unwrap();
+        let at: Instant = "2026-10-08T12:00:00.500Z".parse().unwrap();
         let lines = [line("a"), line("b")];
         let stations = [station("WAT", at)];
         sink.produce(

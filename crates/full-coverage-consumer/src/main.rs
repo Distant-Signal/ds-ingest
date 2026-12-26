@@ -802,7 +802,10 @@ async fn write_stats(
     defaults: &common::Defaults,
     sink: &sink::StatsSink,
 ) {
-    let now = chrono::Utc::now();
+    // The write's one time: the entries' `produced_at`, and chrono's `now` for
+    // the rows, whose types still hold it.
+    let produced_at = common::time::Instant::now();
+    let now = produced_at.into();
     let built = build_stats(
         config,
         shadow_line_ids,
@@ -813,7 +816,7 @@ async fn write_stats(
         now,
     );
     sink.produce(
-        now,
+        produced_at,
         &sink::StatsOutputs {
             lines: &built.lines,
             windows: &built.windows,
