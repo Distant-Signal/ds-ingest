@@ -100,7 +100,7 @@ impl Db {
                 SchemaId::new(schema, 1).unwrap(),
                 "test/pod",
                 format!("{schema}:test-3a6-{}:{key}", self.run),
-                produced_at,
+                produced_at.into(),
                 payload,
             )
             .unwrap(),

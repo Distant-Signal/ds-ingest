@@ -54,7 +54,9 @@ impl Observed {
         Self::at(
             &entry.stream,
             &entry.envelope.schema.to_string(),
-            entry.envelope.produced_at,
+            // The seam: the rows this stamps, and the ds-store functions that
+            // write them, still hold chrono's times.
+            entry.envelope.produced_at.into(),
             Utc::now(),
         )
     }

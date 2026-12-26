@@ -50,6 +50,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use common::darwin::Batch;
+use common::time;
 use ingest_stream::{EncodedEntry, Envelope, EnvelopeError, SchemaId};
 
 use crate::kafka::{Record, RecordSource};
@@ -360,7 +361,7 @@ pub(crate) fn encode(
     schema: &SchemaId,
     producer: &str,
     key: &str,
-    produced_at: DateTime<Utc>,
+    produced_at: time::Instant,
     batch: &Batch,
 ) -> anyhow::Result<Vec<EncodedEntry>> {
     let entry = Envelope::new(schema.clone(), producer, key, produced_at, batch)?;
@@ -426,7 +427,13 @@ pub(crate) struct ProducerSink {
 #[async_trait]
 impl BatchSink for ProducerSink {
     async fn publish(&mut self, key: &str, batch: &Batch) -> anyhow::Result<()> {
-        let parts = encode(&self.schema, &self.producer_id, key, Utc::now(), batch)?;
+        let parts = encode(
+            &self.schema,
+            &self.producer_id,
+            key,
+            time::Instant::now(),
+            batch,
+        )?;
         let receipt = self.progress.idle(self.producer.submit(parts)).await?;
         self.progress.idle(receipt.written()).await?;
         Ok(())
@@ -1031,7 +1038,7 @@ mod tests {
             &schema,
             "darwin-relay/test",
             "darwin-pushport:0@1-2",
-            Utc::now(),
+            time::Instant::now(),
             &batch,
         )
         .expect("encodes");

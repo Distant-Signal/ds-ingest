@@ -744,7 +744,7 @@ mod tests {
     /// before any database work (this pool never connects).
     #[tokio::test]
     async fn an_entry_off_its_stream_or_its_key_is_poison() {
-        use chrono::Utc;
+        use common::time::Instant;
         use ingest_stream::Envelope;
 
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -759,7 +759,7 @@ mod tests {
                 SchemaId::new(schema, 1).unwrap(),
                 "test/pod",
                 key,
-                Utc::now(),
+                Instant::now(),
                 &Vec::<u8>::new(),
             )
             .unwrap(),

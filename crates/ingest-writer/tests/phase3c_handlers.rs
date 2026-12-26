@@ -94,7 +94,7 @@ impl Db {
                 SchemaId::new(schema, 1).unwrap(),
                 "test/pod",
                 format!("{schema}:{}{key}", self.prefix),
-                produced_at,
+                produced_at.into(),
                 payload,
             )
             .unwrap(),
