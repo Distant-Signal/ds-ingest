@@ -175,9 +175,9 @@ pub const UNRECOGNISED_STATUS_METRIC: &str = "island_of_ireland_unrecognised_sta
 /// History rows pruned past the retention window.
 pub const TRAIN_HISTORY_PRUNED_METRIC: &str = "island_of_ireland_history_pruned_rows_total";
 
-/// History rows deleted while a journey leg was still bound to their train
-/// (the hard bound, `IOI_TRAINS_SNAPSHOT_GUARD_MAX_DAYS`, passed with the leg
-/// kept: a leg that lost its train's history), by the `table` label. Exported
+/// History rows deleted while a version of a journey still had their train
+/// (the hard bound, `IOI_TRAINS_SNAPSHOT_GUARD_MAX_DAYS`, passed with the
+/// journey kept: a journey that lost its train's history), by the `table` label. Exported
 /// as `distant_signal_ingest_writer_ioi_history_forced_total`.
 pub const TRAIN_HISTORY_FORCED_METRIC: &str = "ingest_writer_ioi_history_forced_total";
 
@@ -194,8 +194,8 @@ pub const TRACKED_STATES_METRIC: &str = "island_of_ireland_tracked_states_writte
 /// 3. the history's prune, in two tiers: a tracked train's rows once its
 ///    `train_date` is more than `tracked_history_retention_days` before
 ///    Dublin's today, every other train's after `history_retention_days`,
-///    except that a tracked train a journey leg is bound to is kept for as
-///    long as the leg exists, up to `trains_snapshot_guard_max_days` from
+///    except that a train in any version of a journey is kept for as long as
+///    the journey exists, tracked or not, up to `trains_snapshot_guard_max_days` from
 ///    its `train_date` (0: no hold), at most `TRAIN_HISTORY_PRUNE_BATCH` per table per entry (§4.3);
 /// 4. the live feed's freshness marker
 ///    (`island_of_ireland_station_samples_live`), for a non-empty batch.
@@ -328,8 +328,8 @@ fn record_history(
 }
 
 /// The forced prunes of one entry: a WARN with the counts, and the
-/// `table`-labelled counter, only when some row was deleted while a leg was
-/// still bound to its train.
+/// `table`-labelled counter, only when some row was deleted while a
+/// version of a journey still had its train.
 fn record_forced(pruned: store::TrainHistoryPruned) {
     if pruned.forced() == 0 {
         return;
@@ -350,7 +350,7 @@ fn record_forced(pruned: store::TrainHistoryPruned) {
         forced_calls = pruned.forced_calls,
         forced_trains = pruned.forced_trains,
         "island-of-Ireland board history deleted past IOI_TRAINS_SNAPSHOT_GUARD_MAX_DAYS \
-         while a journey leg was still bound to the train; the leg loses its history"
+         while a version of a journey still had the train; the journey loses its history"
     );
 }
 

@@ -126,16 +126,14 @@ pub struct Config {
     pub ioi_tracked_train_history_retention_days: u32,
 
     /// Hard upper bound, in days of `train_date` before Dublin's today, on
-    /// the journey hold. The board history of a tracked train a journey leg
-    /// is bound to (`journey_legs.train_subscription_id` ->
-    /// `train_subscriptions.trains_id`) is kept past
-    /// `--ioi-tracked-train-history-retention-days` for as long as the leg
-    /// exists, like the aggregator's hold on a bound GB `trains` row; the api
-    /// deletes the leg at its 548-day journey retention, which releases the
-    /// train. Past this bound the rows go anyway. Named and defaulted like
+    /// the journey hold. The board history of a train in any version of a
+    /// journey, the current one or an earlier one, tracked or not (ds-core's
+    /// view `journey_version_trains`), is kept past both retention windows
+    /// for as long as the journey exists, like the aggregator's hold on a GB
+    /// `trains` row; the api deletes the journey at its 548-day retention,
+    /// which releases the train. Past this bound the rows go anyway. Named and defaulted like
     /// the aggregator's variable (600, above the journey retention); 0 turns
-    /// the hold off. Needs the writer role's SELECT on
-    /// `journey_legs (train_subscription_id)` (ds-core v0.17.6 or later).
+    /// the hold off. Needs the writer role's SELECT on that view.
     #[arg(
         long,
         env = "IOI_TRAINS_SNAPSHOT_GUARD_MAX_DAYS",

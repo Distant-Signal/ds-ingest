@@ -851,12 +851,12 @@ async fn island_of_ireland_samples_derive_tracked_state_and_keep_tracked_history
     db.cleanup().await;
 }
 
-/// Journey hold (DS-638): a tracked Irish train a journey leg is bound to
-/// keeps its board history past the tracked cutoff, up to
-/// `IOI_TRAINS_SNAPSHOT_GUARD_MAX_DAYS`; an unbound tracked train and an
-/// untracked one are pruned; deleting the leg releases the train. Runs as
-/// the writer role, so it also proves the role's grants on `journey_legs`
-/// and `train_subscriptions` cover the hold's join.
+/// Journey hold (DS-638, DS-1371): an Irish train in the current or an
+/// earlier version of a journey keeps its board history past both cutoffs, up
+/// to `IOI_TRAINS_SNAPSHOT_GUARD_MAX_DAYS`; a tracked train in no journey and
+/// an untracked one are pruned; deleting the journey releases the train. Runs
+/// as the writer role, so it also proves the role's grant on the view
+/// `journey_version_trains`.
 #[tokio::test]
 #[ignore = "requires a live database (DATABASE_URL)"]
 #[expect(
@@ -874,9 +874,10 @@ async fn island_of_ireland_history_of_a_journey_bound_train_is_held() {
         .execute(&db.admin)
         .await
         .unwrap();
-    // Z3C7: tracked and bound to a leg; Z3C8: tracked, no leg; Z3C9: not
-    // tracked. All 400 days old, far past the 30-day tracked cutoff.
-    for code in ["Z3C7", "Z3C8", "Z3C9"] {
+    // Z3C6: in an earlier version only, so not tracked any more; Z3C7:
+    // tracked and bound to a leg; Z3C8: tracked, no leg; Z3C9: not tracked.
+    // All 400 days old, far past the 30-day tracked cutoff.
+    for code in ["Z3C6", "Z3C7", "Z3C8", "Z3C9"] {
         for sql in [
             "INSERT INTO island_of_ireland_trains (network, train_code, train_date, origin, \
              destination, status, first_seen_at, last_seen_at, changed_at) VALUES \
@@ -931,6 +932,20 @@ async fn island_of_ireland_history_of_a_journey_bound_train_is_held() {
     .execute(&db.admin)
     .await
     .unwrap();
+    sqlx::query(
+        "WITH t AS (INSERT INTO trains (train_uid, service_date) \
+                    VALUES ('ie:Z3C6', $2) RETURNING id, train_uid, service_date), \
+              r AS (INSERT INTO journey_revisions (journey_id, revision_no, reason, actor) \
+                    VALUES ($1, 1, 'booked', 'owner') RETURNING id) \
+         INSERT INTO journey_revision_legs \
+             (revision_id, position, kind, train_uid, service_date, trains_id) \
+         SELECT r.id, 1, 'train', t.train_uid, t.service_date, t.id FROM r, t",
+    )
+    .bind(journey)
+    .bind(old)
+    .execute(&db.admin)
+    .await
+    .unwrap();
 
     let left = || {
         let admin = db.admin.clone();
@@ -956,9 +971,13 @@ async fn island_of_ireland_history_of_a_journey_bound_train_is_held() {
         )
     };
 
-    // Default hold (600 days): only the bound train's history survives.
+    // Default hold (600 days): only the journey's trains keep their history.
     db.applied(&empty("held-1")).await;
-    assert_eq!(left().await, ["Z3C7"], "the bound train's history is held");
+    assert_eq!(
+        left().await,
+        ["Z3C6", "Z3C7"],
+        "the history of the journey's trains is held"
+    );
 
     // A hold shorter than the train's age forces the prune.
     db.applied_with(
@@ -971,10 +990,10 @@ async fn island_of_ireland_history_of_a_journey_bound_train_is_held() {
     .await;
     assert!(
         left().await.is_empty(),
-        "past the hard bound the history goes, leg or not"
+        "past the hard bound the history goes, journey or not"
     );
 
-    // Re-seed the bound train's history; deleting the leg releases it.
+    // Re-seed the bound train's history; deleting the journey releases it.
     for sql in [
         "INSERT INTO island_of_ireland_trains (network, train_code, train_date, origin, \
          destination, status, first_seen_at, last_seen_at, changed_at) VALUES \
@@ -993,7 +1012,10 @@ async fn island_of_ireland_history_of_a_journey_bound_train_is_held() {
         .await
         .unwrap();
     db.applied(&empty("released")).await;
-    assert!(left().await.is_empty(), "the leg is gone, so is the hold");
+    assert!(
+        left().await.is_empty(),
+        "the journey is gone, so is the hold"
+    );
     db.cleanup().await;
 }
 
