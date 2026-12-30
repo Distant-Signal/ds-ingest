@@ -5,6 +5,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use common::time::ClockTime;
+
 use crate::config::LineMembershipMode;
 
 #[cfg(test)]
@@ -180,9 +182,9 @@ pub(crate) fn build_line_geometry(
 struct CallingPointLite {
     tiploc: String,
     #[serde(default)]
-    booked_arrival: Option<chrono::NaiveTime>,
+    booked_arrival: Option<ClockTime>,
     #[serde(default)]
-    booked_departure: Option<chrono::NaiveTime>,
+    booked_departure: Option<ClockTime>,
     #[serde(default)]
     day_offset: u8,
 }
@@ -242,9 +244,9 @@ struct LinePopBuilder<'a> {
     saw_schedule_facts: bool,
 }
 
-fn utc_minutes(date: chrono::NaiveDate, day_offset: u8, time: chrono::NaiveTime) -> u32 {
+fn utc_minutes(date: chrono::NaiveDate, day_offset: u8, time: ClockTime) -> u32 {
     let date = date + chrono::Duration::days(i64::from(day_offset));
-    let instant = common::rail_day::london_to_utc(date, time);
+    let instant = common::rail_day::london_to_utc(date, time.into());
     u32::try_from(instant.timestamp().div_euclid(60)).unwrap_or(0)
 }
 
