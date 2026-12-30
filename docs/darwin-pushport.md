@@ -129,7 +129,8 @@ batch the writer applies; an empty batch records nothing.
 A row joins DS's trains by `(uid, ssd)` = `(trains.train_uid,
 trains.service_date)`. A TS location replaces only the groups it carries
 (platform, arrival, departure, pass). The aggregator prunes all three
-Darwin tables two days after their service date.
+Darwin tables 14 days after their service date, and keeps a train that a
+journey is bound to for longer.
 
 ## Switching on the Push Port
 
